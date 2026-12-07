@@ -2,18 +2,18 @@
 
 Fork de [AnimalCrossingRustPort](https://github.com/LeftInWalmart/AnimalCrossingRustPort) para **Animal Crossing de GameCube, edición estadounidense GAFE01, revisión 0**. El port ejecuta el código PowerPC recompilado a Rust y usa Bevy para presentar los gráficos, el audio y los controles en PC.
 
-## Jugar
+## Instalar y jugar
 
-Necesitas una imagen de tu disco `GAFE01`. Los ejecutables de esta compilación se entregan aparte del repositorio. La distribución de prueba requiere la imagen durante la ejecución.
+Necesitas una imagen de tu disco **GAFE01, revisión 0**. El repositorio publica el código escrito a mano y las herramientas. Desde un clon limpio, primero genera el código Rust y la imagen de arranque a partir de tu disco. Sigue la guía de tu sistema.
 
-| Plataforma | Abrir el juego | Estado de verificación |
+| Plataforma | Compilar desde un clon | Ejecutar tu paquete local |
 |---|---|---|
-| **Linux x86-64** | Ejecuta `./Jugar.sh` desde una sesión gráfica con Zenity. También admite una ruta como argumento. | Fedora 45. |
-| **Windows x86-64** | Abre `Jugar.cmd` o arrastra tu imagen sobre el lanzador. | Compilación de Windows probada bajo Wine. Prueba nativa pendiente. |
+| **Linux x86‑64** | [Guía de instalación y compilación para Linux](docs/compilar.md#linux-x86-64) | Ejecuta `./Jugar.sh`. Instala Zenity si quieres usar el selector de disco. También puedes pasar la ruta en la terminal. |
+| **Windows x86‑64** | [Guía de instalación y compilación para Windows](docs/compilar.md#windows-x86-64) | Abre `Jugar.cmd` o arrastra tu imagen sobre él. El selector usa Windows PowerShell. |
 
 Al abrir sin argumentos, el port comprueba `game.iso` y busca imágenes compatibles junto al ejecutable y en la carpeta desde la que lo abriste. Si falta la imagen o hay varias compatibles, abre un selector. Tras validar la imagen elegida, intenta copiarla como `game.iso` junto al ejecutable. Conserva un `game.iso` existente y usa la ruta de origen si la copia falla. También puedes pasar la ruta o indicar `AC_DISC`. `--check-disc` realiza la comprobación sin abrir el juego ni copiar archivos.
 
-El build Linux de referencia requiere **glibc 2.44**, ALSA, Wayland, udev y un controlador gráfico compatible. Para una distro con glibc anterior, compila en esa distro o en un entorno con una base compatible. En Windows se requiere un controlador compatible con Direct3D 12 o Vulkan. Consulta [la guía del paquete](packaging/LEEME.md) para ver los comandos de lanzamiento.
+El build Linux de referencia se preparó en Fedora 45 y requiere **glibc 2.44** en ese paquete. Si usas una distribución con glibc anterior, genera y compila localmente. En Windows usa un controlador compatible con Direct3D 12 o Vulkan. El build cruzado de referencia se probó bajo Wine en iteraciones anteriores. La prueba nativa de Windows sigue pendiente. [Guía de los lanzadores](packaging/LEEME.md)
 
 ### Controles y partidas
 
@@ -51,27 +51,14 @@ El [directorio de texturas 4K](textures/packs/4k/README.md) reserva la estructur
 - Rechazo de CISO con tamaño de bloque cero.
 - Lanzadores para Linux y Windows que fijan el directorio de la tarjeta virtual.
 - El renderizador usa el descarte de caras pedido por GX y conserva la orientación al convertir tiras de triángulos. El modelo del buzón usa ese estado para dibujar el cuerpo y la tapa.
+- Presets de ventana, escala de renderizado, campo visual panorámico y zoom alejado. En vista ampliada, el descarte de actores tiene en cuenta la proyección y **Smooth acres** solicita vecinas antes y reduce el desplazamiento de cámara en el cruce.
+- Los rectángulos de fundido y fondos de pantalla completa usan el ancho disponible. El HUD se mantiene centrado. El resultado en el pueblo y al introducir nombres sigue pendiente de validación visual.
 
-## Construir desde el código
+## Generación y distribución
 
-Los archivos que se generan a partir del disco quedan locales y están excluidos de Git.
+El flujo toma `main.dol` y `foresta.rel.szs` de tu imagen, enlaza el módulo, analiza el PowerPC con Ghidra, exporta p-code y genera Rust. Cargo compila ese resultado junto con el runtime. Los CSV generados, el C de referencia, las partes recompiladas y la imagen de arranque se mantienen en tu equipo. [Guía completa de compilación](docs/compilar.md) · [Manual original](docs/upstream.md#what-this-repository-contains)
 
-1. **Extrae y genera el workspace.** El [manual original](docs/upstream.md#what-this-repository-contains) describe la extracción, el enlace de `foresta.rel`, la exportación desde Ghidra y la generación de Rust, incluidos los requisitos de herramientas.
-2. **Compila el cliente de escritorio.** Si partes de una generación sin lockfile, ejecuta primero `cargo generate-lockfile` dentro de `rust/`. Conserva ese archivo para repetir el build con las mismas dependencias.
-
-   ```bash
-   cd rust
-   cargo build --locked -p ac-bevy
-   ```
-
-   El perfil dev generado aplica optimización a las partes recompiladas. Cargo deja `ac-bevy` o `ac-bevy.exe` en `target/debug/`. Pasa la ruta de tu disco como argumento para ejecutar el binario.
-3. **Verifica una reconstrucción.** Ejecuta el preflight sin interfaz con `AC_DISC` apuntando a la imagen y revisa `preflight_report.txt`.
-
-   ```bash
-   AC_DISC="/ruta/a/Animal Crossing.iso" cargo run --locked -p ac-recomp --bin preflight -- 90
-   ```
-
-   En PowerShell, asigna la ruta con `$env:AC_DISC = 'C:\ruta\Animal Crossing.iso'` y ejecuta el mismo comando de Cargo.
+La distribución pública de este fork es de **código fuente y herramientas**. Aunque GitHub admite binarios como archivos de una Release, los ejecutables de este port contienen funciones y secciones generadas desde el disco. Los paquetes actuales son para uso local. Las imágenes de disco, datos extraídos, compilaciones locales y tarjetas guardadas quedan fuera de Git. [Límites de GitHub Releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 
 ## Arquitectura
 
