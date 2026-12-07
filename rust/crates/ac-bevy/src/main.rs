@@ -1,4 +1,4 @@
-//! Bevy 3D host for the recompiled BMX XXX executable.
+//! Bevy 3D host for the recompiled Animal Crossing executable.
 //!
 //! The recompiled game runs on its own threads (one host thread per guest OS thread). Every
 //! frame the game finishes on its GX pipe is decoded by `gc_runtime::gx` into clip-space
@@ -12,6 +12,7 @@
 
 mod gxrender;
 mod input;
+mod launch;
 mod settings;
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -40,7 +41,15 @@ struct StatusText;
 struct PendingLink(Option<(Arc<FrameShared>, Arc<pad::PadShared>)>);
 
 fn main() {
-    let mut cpu = ac_recomp::boot();
+    let disc = match launch::disc() {
+        Ok(Some(disc)) => disc,
+        Ok(None) => return,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    let mut cpu = ac_recomp::boot_with_disc(disc);
     let m = gc_runtime::machine();
     let (frames, pad, audio) = (m.frames.clone(), m.pad.clone(), m.audio.clone());
     std::thread::Builder::new()

@@ -190,3 +190,19 @@ builds faster but the game then runs slower.
 ### Known gaps
 - No rumble. The GBA link (island and e-Reader features), the DSP's GBA/card-unlock tasks, and
   JAudio DSP reverb/filters are not emulated.
+
+## Portable PC launch
+
+Run `ac-bevy "/path/to/your-disc.iso"`, or put your image next to the executable as `game.iso`.
+`AC_DISC` and the original Windows default remain supported. The executable checks the GAFE01
+revision 0 header and filesystem before starting the runtime. Use `ac-bevy --check-disc <path>`
+to check an image without opening the game.
+
+The `packaging/` launchers assume that the executable is named `AnimalCrossing` on Linux or
+`AnimalCrossing.exe` on Windows, in the same writable directory as the launchers. Each launcher
+uses that directory as the working directory so the memory card is found consistently.
+
+After generating the Rust workspace as described above, keep the provided local `Cargo.lock` or
+run `cargo generate-lockfile` once in `rust/`. Then run `cargo build --locked -p ac-bevy` on the
+target platform. The dev profile in the generated workspace has optimization
+enabled. The executable is written to `rust/target/debug/`.
