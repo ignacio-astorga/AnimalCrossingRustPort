@@ -34,6 +34,7 @@ Los lanzadores abren el juego desde el directorio del paquete. Allí se crea `me
 - Validación del identificador, la revisión y la estructura básica de la tabla de archivos del disco, con errores legibles antes de iniciar Bevy.
 - Rechazo de CISO con tamaño de bloque cero.
 - Lanzadores para Linux y Windows que fijan el directorio de la tarjeta virtual.
+- El renderizador usa el descarte de caras pedido por GX y conserva la orientación al convertir tiras de triángulos. El modelo del buzón usa ese estado para dibujar el cuerpo y la tapa.
 
 ## Construir desde el código
 

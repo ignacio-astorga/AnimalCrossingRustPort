@@ -92,7 +92,7 @@ struct Gpu {
     tev_module: ShaderModule,
     tev_bgl: BindGroupLayout,
     tev_layout: PipelineLayout,
-    /// Pipelines per (Z mode, blend mode). Shared with the background prewarm threads.
+    /// Pipelines per (Z and cull modes, blend mode). Shared with the prewarm threads.
     tev_pipelines: Arc<Mutex<HashMap<(u32, u32), RenderPipeline>>>,
     copy_bgl: BindGroupLayout,
     copy_pipeline: RenderPipeline,
@@ -492,7 +492,7 @@ impl Gpu {
         gpu
     }
 
-    /// Make sure the pipeline for (zmode, blend) exists. A state never seen before compiles
+    /// Make sure the pipeline for this draw state exists. A state never seen before compiles
     /// here (once per install: it is recorded and prebuilt in the background next time).
     fn tev_pipeline(&mut self, device: &Device, zmode: u32, blend: u32) {
         if self.tev_pipelines.lock().unwrap().contains_key(&(zmode, blend)) {
@@ -540,6 +540,11 @@ fn remember_pipeline_key(zmode: u32, blend: u32) {
     }
 }
 
+fn batch_pipeline_key(batch: &gc_runtime::gx::Batch) -> (u32, u32) {
+    // BP registers occupy 24 bits. Keep the on-disk key pairs compatible with old caches.
+    (batch.tev.pipe[0] | (batch.cull << 24), batch.tev.pipe[1])
+}
+
 fn build_tev_pipeline(device: &Device, module: &ShaderModule, layout: &PipelineLayout, zmode: u32, blend: u32) -> RenderPipeline {
     {
         let attrs = vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
@@ -547,6 +552,13 @@ fn build_tev_pipeline(device: &Device, module: &ShaderModule, layout: &PipelineL
             (compare((zmode >> 1) & 7), (zmode >> 4) & 1 != 0)
         } else {
             (CompareFunction::Always, false)
+        };
+        // BP GEN_MODE's hardware encodings are 1 = discard CCW, 2 = discard CW in
+        // our Y-up clip space. The GX SDK swaps its public Front and Back values.
+        let cull_mode = match (zmode >> 24) & 3 {
+            1 => Some(Face::Front),
+            2 => Some(Face::Back),
+            _ => None,
         };
         device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("gx_tev"),
@@ -561,7 +573,7 @@ fn build_tev_pipeline(device: &Device, module: &ShaderModule, layout: &PipelineL
                     attributes: &attrs,
                 }],
             },
-            primitive: PrimitiveState { cull_mode: None, ..Default::default() },
+            primitive: PrimitiveState { front_face: FrontFace::Ccw, cull_mode, ..Default::default() },
             depth_stencil: Some(DepthStencilState {
                 format: EFB_DEPTH,
                 depth_write_enabled: Some(depth_write),
@@ -788,7 +800,8 @@ impl Gpu {
         let mut groups: HashMap<[Option<u64>; 8], BindGroup> = HashMap::new();
         let mut batch_group = Vec::with_capacity(f.batches.len());
         for b in &f.batches {
-            self.tev_pipeline(device, b.tev.pipe[0], b.tev.pipe[1]);
+            let (zmode, blend) = batch_pipeline_key(b);
+            self.tev_pipeline(device, zmode, blend);
             let key = b.tev.textures;
             if !groups.contains_key(&key) {
                 let slots: Vec<(TextureView, Sampler)> = key.iter().map(|k| self.slot(device, queue, frames, *k)).collect();
@@ -807,7 +820,7 @@ impl Gpu {
         }
         let pipes: HashMap<(u32, u32), RenderPipeline> = {
             let map = self.tev_pipelines.lock().unwrap();
-            f.batches.iter().map(|b| (b.tev.pipe[0], b.tev.pipe[1])).filter_map(|k| map.get(&k).map(|p| (k, p.clone()))).collect()
+            f.batches.iter().map(batch_pipeline_key).filter_map(|k| map.get(&k).map(|p| (k, p.clone()))).collect()
         };
         for c in copies.iter().filter(|c| c.clear) {
             let (z, b) = (c.regs[4], c.regs[5]);
@@ -876,7 +889,7 @@ impl Gpu {
                     continue;
                 }
                 pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                let Some(pipe) = pipes.get(&(b.tev.pipe[0], b.tev.pipe[1])) else { continue };
+                let Some(pipe) = pipes.get(&batch_pipeline_key(b)) else { continue };
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &groups[&batch_group[i]], &[(i as u64 * TEV_STRIDE) as u32]);
                 pass.draw_indexed(r.clone(), *base, 0..1);

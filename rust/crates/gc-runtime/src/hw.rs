@@ -67,7 +67,6 @@ const AI_SCNT: u32 = 0x6C08;
 pub struct Hardware {
     mmio: Vec<u8>,
     lc: Vec<u8>,
-    pub gx: gx::Gx,
     /// CPU FIFO attached to the GP (false while it is redirected to build a display list).
     pub gx_link: bool,
     pub dsp: crate::dsp::Dsp,
@@ -82,7 +81,6 @@ impl Default for Hardware {
         Hardware {
             mmio: vec![0; MMIO_SIZE as usize],
             lc: vec![0; LC_SIZE as usize],
-            gx: gx::Gx::default(),
             gx_link: true,
             dsp: crate::dsp::Dsp::default(),
             gather: Vec::with_capacity(32),
