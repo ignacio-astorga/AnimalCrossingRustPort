@@ -11,7 +11,7 @@
 //! * at each copy the EFB rectangle is converted (copy format, colour or Z source, 2×2 box
 //!   filter, intensity) into a texture kept per destination address, which draws referencing
 //!   that address sample (`gx_copy.wgsl`); a copy with the clear bit then clears the rectangle;
-//! * the XFB copy is what the window shows (`gx_blit.wgsl`), letterboxed to 4:3.
+//! * the XFB copy is fitted or cropped to the window without stretching (`gx_blit.wgsl`).
 //!
 //! Runs in the render world as part of the camera's Core3d schedule, before the UI pass, so
 //! the overlay text still draws on top.
@@ -22,6 +22,7 @@ use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::ViewTarget;
 use bevy::render::RenderApp;
+use crate::settings::Framing;
 use gc_runtime::gx::{Frame, FrameShared, TevState, RT_TAG};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -46,9 +47,10 @@ impl Plugin for GxRenderPlugin {
 struct GxState {
     gpu: Option<Gpu>,
     shown: u64,
+    shown_aspect: Option<f32>,
 }
 
-const TEV_UNIFORM_SIZE: u64 = 624;
+const TEV_UNIFORM_SIZE: u64 = 640;
 const TEV_STRIDE: u64 = 768;
 const COPY_UNIFORM_SIZE: u64 = 80;
 const COPY_STRIDE: u64 = 256;
@@ -58,6 +60,35 @@ const VERTEX_FLOATS: usize = 28;
 const _: () = assert!(std::mem::size_of::<gc_runtime::gx::GpuVertex>() == VERTEX_FLOATS * 4);
 const EFB_COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const EFB_DEPTH: TextureFormat = TextureFormat::Depth32Float;
+const CONSOLE_ASPECT: f32 = 4.0 / 3.0;
+const MAX_WIDE_ASPECT: f32 = 2.5;
+
+fn presentation_aspect(width: f32, height: f32, framing: Framing) -> f32 {
+    if framing == Framing::Wide {
+        (width / height).clamp(CONSOLE_ASPECT, MAX_WIDE_ASPECT)
+    } else {
+        CONSOLE_ASPECT
+    }
+}
+
+fn output_geometry(width: f32, height: f32, framing: Framing, aspect: f32) -> ([f32; 4], [f32; 2]) {
+    match framing {
+        Framing::Fit | Framing::Wide => {
+            let w = width.min(height * aspect);
+            let h = height.min(width / aspect);
+            ([(width - w) / 2.0, (height - h) / 2.0, w, h], [1.0, 1.0])
+        }
+        Framing::Fill => (
+            [0.0, 0.0, width, height],
+            [(width / (height * aspect)).min(1.0), (height * aspect / width).min(1.0)],
+        ),
+    }
+}
+
+fn camera_clip_scale(aspect: f32, zoom: f32, orthographic: bool) -> [f32; 2] {
+    let x = CONSOLE_ASPECT / aspect;
+    if orthographic { [x, 1.0] } else { [x * zoom, zoom] }
+}
 
 struct Target {
     _tex: Texture,
@@ -92,7 +123,7 @@ struct Gpu {
     tev_module: ShaderModule,
     tev_bgl: BindGroupLayout,
     tev_layout: PipelineLayout,
-    /// Pipelines per (Z mode, blend mode). Shared with the background prewarm threads.
+    /// Pipelines per (Z and cull modes, blend mode). Shared with the prewarm threads.
     tev_pipelines: Arc<Mutex<HashMap<(u32, u32), RenderPipeline>>>,
     copy_bgl: BindGroupLayout,
     copy_pipeline: RenderPipeline,
@@ -230,7 +261,7 @@ fn color_target(blend: u32) -> ColorTargetState {
     ColorTargetState { format: EFB_COLOR, blend: state, write_mask }
 }
 
-fn tev_bytes(t: &TevState) -> Vec<u8> {
+fn tev_bytes(t: &TevState, clip_scale: [f32; 2]) -> Vec<u8> {
     let mut b = Vec::with_capacity(TEV_STRIDE as usize);
     for st in &t.stages {
         for v in st {
@@ -250,6 +281,9 @@ fn tev_bytes(t: &TevState) -> Vec<u8> {
         b.extend_from_slice(&v.to_le_bytes());
     }
     for v in t.ind.iter().chain(t.ind_cmd.iter()).chain(t.ind_mtx.iter()) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [clip_scale[0], clip_scale[1], 0.0, 0.0] {
         b.extend_from_slice(&v.to_le_bytes());
     }
     debug_assert_eq!(b.len() as u64, TEV_UNIFORM_SIZE);
@@ -492,7 +526,7 @@ impl Gpu {
         gpu
     }
 
-    /// Make sure the pipeline for (zmode, blend) exists. A state never seen before compiles
+    /// Make sure the pipeline for this draw state exists. A state never seen before compiles
     /// here (once per install: it is recorded and prebuilt in the background next time).
     fn tev_pipeline(&mut self, device: &Device, zmode: u32, blend: u32) {
         if self.tev_pipelines.lock().unwrap().contains_key(&(zmode, blend)) {
@@ -540,6 +574,11 @@ fn remember_pipeline_key(zmode: u32, blend: u32) {
     }
 }
 
+fn batch_pipeline_key(batch: &gc_runtime::gx::Batch) -> (u32, u32) {
+    // BP registers occupy 24 bits. Keep the on-disk key pairs compatible with old caches.
+    (batch.tev.pipe[0] | (batch.cull << 24), batch.tev.pipe[1])
+}
+
 fn build_tev_pipeline(device: &Device, module: &ShaderModule, layout: &PipelineLayout, zmode: u32, blend: u32) -> RenderPipeline {
     {
         let attrs = vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
@@ -547,6 +586,13 @@ fn build_tev_pipeline(device: &Device, module: &ShaderModule, layout: &PipelineL
             (compare((zmode >> 1) & 7), (zmode >> 4) & 1 != 0)
         } else {
             (CompareFunction::Always, false)
+        };
+        // BP GEN_MODE's hardware encodings are 1 = discard CCW, 2 = discard CW in
+        // our Y-up clip space. The GX SDK swaps its public Front and Back values.
+        let cull_mode = match (zmode >> 24) & 3 {
+            1 => Some(Face::Front),
+            2 => Some(Face::Back),
+            _ => None,
         };
         device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("gx_tev"),
@@ -561,7 +607,7 @@ fn build_tev_pipeline(device: &Device, module: &ShaderModule, layout: &PipelineL
                     attributes: &attrs,
                 }],
             },
-            primitive: PrimitiveState { cull_mode: None, ..Default::default() },
+            primitive: PrimitiveState { front_face: FrontFace::Ccw, cull_mode, ..Default::default() },
             depth_stencil: Some(DepthStencilState {
                 format: EFB_DEPTH,
                 depth_write_enabled: Some(depth_write),
@@ -699,7 +745,7 @@ impl Gpu {
     /// Replay one GX frame: draws, EFB copies, clears; ends with the XFB updated.
     /// `scale`: internal resolution multiplier (the EFB and every copy are rendered that many
     /// times larger than the console's 640x528 and downsampled for display: supersampling).
-    fn render_frame(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, frames: &FrameShared, f: &Frame, scale: u32) {
+    fn render_frame(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, frames: &FrameShared, f: &Frame, scale: u32, camera: (f32, f32)) {
         self.tick += 1;
         if self.tick % 60 == 0 {
             let cutoff = self.tick.saturating_sub(600);
@@ -758,7 +804,14 @@ impl Gpu {
             verts.extend_from_slice(&b.verts);
             indices.extend_from_slice(&b.indices);
             ranges.push((start..indices.len() as u32, base));
-            tev.extend_from_slice(&tev_bytes(&b.tev));
+            let (aspect, zoom) = camera;
+            let orthographic = b.is_orthographic();
+            let clip_scale = if b.fullscreen_overlay {
+                [1.0, 1.0]
+            } else {
+                camera_clip_scale(aspect, zoom, orthographic)
+            };
+            tev.extend_from_slice(&tev_bytes(&b.tev, clip_scale));
         }
         let vbytes = verts.len() * VERTEX_FLOATS * 4;
         Self::ensure_buffer(device, &mut self.vertex_buf, vbytes as u64, BufferUsages::VERTEX, "gx_vertices");
@@ -788,7 +841,8 @@ impl Gpu {
         let mut groups: HashMap<[Option<u64>; 8], BindGroup> = HashMap::new();
         let mut batch_group = Vec::with_capacity(f.batches.len());
         for b in &f.batches {
-            self.tev_pipeline(device, b.tev.pipe[0], b.tev.pipe[1]);
+            let (zmode, blend) = batch_pipeline_key(b);
+            self.tev_pipeline(device, zmode, blend);
             let key = b.tev.textures;
             if !groups.contains_key(&key) {
                 let slots: Vec<(TextureView, Sampler)> = key.iter().map(|k| self.slot(device, queue, frames, *k)).collect();
@@ -807,7 +861,7 @@ impl Gpu {
         }
         let pipes: HashMap<(u32, u32), RenderPipeline> = {
             let map = self.tev_pipelines.lock().unwrap();
-            f.batches.iter().map(|b| (b.tev.pipe[0], b.tev.pipe[1])).filter_map(|k| map.get(&k).map(|p| (k, p.clone()))).collect()
+            f.batches.iter().map(batch_pipeline_key).filter_map(|k| map.get(&k).map(|p| (k, p.clone()))).collect()
         };
         for c in copies.iter().filter(|c| c.clear) {
             let (z, b) = (c.regs[4], c.regs[5]);
@@ -870,13 +924,19 @@ impl Gpu {
             for i in next..end.min(f.batches.len()) {
                 let b = &f.batches[i];
                 let (r, base) = &ranges[i];
-                let [x0, y0, x1, y1] = b.rect.map(|v| v * scale);
+                let [mut x0, y0, mut x1, y1] = b.rect.map(|v| v * scale);
+                if b.is_orthographic() && !b.fullscreen_overlay && camera.0 > CONSOLE_ASPECT {
+                    let center = efb_size.0 as f32 / 2.0;
+                    let horizontal = CONSOLE_ASPECT / camera.0;
+                    x0 = (center + (x0 as f32 - center) * horizontal).floor() as u32;
+                    x1 = (center + (x1 as f32 - center) * horizontal).ceil() as u32;
+                }
                 let (x1, y1) = (x1.min(efb_size.0), y1.min(efb_size.1));
                 if r.is_empty() || x1 <= x0 || y1 <= y0 {
                     continue;
                 }
                 pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                let Some(pipe) = pipes.get(&(b.tev.pipe[0], b.tev.pipe[1])) else { continue };
+                let Some(pipe) = pipes.get(&batch_pipeline_key(b)) else { continue };
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &groups[&batch_group[i]], &[(i as u64 * TEV_STRIDE) as u32]);
                 pass.draw_indexed(r.clone(), *base, 0..1);
@@ -924,9 +984,11 @@ impl Gpu {
     }
 
     /// Show the XFB in the window (4:3, letterboxed).
-    fn blit(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, target: &ViewTarget, gamma: f32) {
-        let disp: Vec<u8> = [gamma, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        queue.write_buffer(&self.display_buf, 0, &disp);
+    fn blit(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, target: &ViewTarget, gamma: f32, framing: Framing, aspect: f32) {
+        let size = target.main_texture().size();
+        let ([x, y, w, h], [u, v]) = output_geometry(size.width as f32, size.height as f32, framing, aspect);
+        let disp = [gamma, u, v, 0.0].map(f32::to_le_bytes);
+        queue.write_buffer(&self.display_buf, 0, disp.as_flattened());
         let format = target.main_texture_format();
         if !self.blit_pipelines.contains_key(&format) {
             let p = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -959,9 +1021,6 @@ impl Gpu {
                 ],
             }));
         }
-        let size = target.main_texture().size();
-        let (w, h) = (size.width as f32, size.height as f32);
-        let (vw, vh) = if w / h > 4.0 / 3.0 { (h * 4.0 / 3.0, h) } else { (w, w * 3.0 / 4.0) };
         let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
             label: Some("gx_blit"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -975,7 +1034,7 @@ impl Gpu {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_viewport((w - vw) / 2.0, (h - vh) / 2.0, vw, vh, 0.0, 1.0);
+        pass.set_viewport(x, y, w, h, 0.0, 1.0);
         pass.set_pipeline(&self.blit_pipelines[&format]);
         pass.set_bind_group(0, self.blit_group.as_ref().unwrap(), &[]);
         pass.draw(0..3, 0..1);
@@ -994,21 +1053,59 @@ fn gx_pass(
     let target = view.into_inner();
     let Some(link) = link else { return };
     let device = device.wgpu_device();
-    let GxState { gpu, shown } = &mut *st;
+    let GxState { gpu, shown, shown_aspect } = &mut *st;
     let gpu = gpu.get_or_insert_with(|| Gpu::new(device, &queue));
+    let (gamma, framing, zoom) = settings.as_ref().map_or((1.0, Framing::Fit, 1.0), |s| {
+        (s.gamma, s.framing, s.camera_zoom as f32 / 100.0)
+    });
+    let size = target.main_texture().size();
+    let aspect = presentation_aspect(size.width as f32, size.height as f32, framing);
+    let clip_scale = camera_clip_scale(aspect, zoom, false);
+    let smooth_acres = settings.as_ref().is_some_and(|s| s.smooth_acres) && clip_scale != [1.0, 1.0];
+    gc_runtime::view_options::set_projection(clip_scale, smooth_acres);
     let n = link.0.count();
     if n != *shown {
         *shown = n;
+        *shown_aspect = Some(aspect);
         let f = link.0.latest();
         let scale = settings.as_ref().map_or(1, |s| s.internal_res);
-        gpu.render_frame(device, &queue, ctx.command_encoder(), &link.0, &f, scale);
+        gpu.render_frame(device, &queue, ctx.command_encoder(), &link.0, &f, scale, (aspect, zoom));
     }
-    let gamma = settings.map_or(1.0, |s| s.gamma);
-    gpu.blit(device, &queue, ctx.command_encoder(), target, gamma);
+    gpu.blit(device, &queue, ctx.command_encoder(), target, gamma, framing, shown_aspect.unwrap_or(aspect));
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{CONSOLE_ASPECT, Framing, camera_clip_scale, output_geometry, presentation_aspect};
+
+    #[test]
+    fn fit_preserves_the_full_console_image_on_square_and_ultrawide_displays() {
+        assert_eq!(output_geometry(1080.0, 1080.0, Framing::Fit, CONSOLE_ASPECT), ([0.0, 135.0, 1080.0, 810.0], [1.0, 1.0]));
+        assert_eq!(output_geometry(3440.0, 1440.0, Framing::Fit, CONSOLE_ASPECT), ([760.0, 0.0, 1920.0, 1440.0], [1.0, 1.0]));
+    }
+
+    #[test]
+    fn fill_crops_only_the_axis_that_would_otherwise_be_letterboxed() {
+        let (_, square) = output_geometry(1080.0, 1080.0, Framing::Fill, CONSOLE_ASPECT);
+        assert_eq!(square, [0.75, 1.0]);
+        let (viewport, wide) = output_geometry(3440.0, 1440.0, Framing::Fill, CONSOLE_ASPECT);
+        assert_eq!(viewport, [0.0, 0.0, 3440.0, 1440.0]);
+        assert_eq!(wide, [1.0, 1920.0 / 3440.0]);
+    }
+
+    #[test]
+    fn wide_projects_more_world_without_cropping_the_xfb() {
+        let aspect = presentation_aspect(3440.0, 1440.0, Framing::Wide);
+        let (viewport, sample) = output_geometry(3440.0, 1440.0, Framing::Wide, aspect);
+        assert!((viewport[2] - 3440.0).abs() < 0.001);
+        assert_eq!(sample, [1.0, 1.0]);
+        let [x, y] = camera_clip_scale(aspect, 0.85, false);
+        assert!(1.2 * x < 1.0);
+        assert_eq!(y, 0.85);
+        assert_eq!(camera_clip_scale(aspect, 0.85, true), camera_clip_scale(aspect, 1.0, true));
+        assert_eq!(camera_clip_scale(CONSOLE_ASPECT, 1.0, false), [1.0, 1.0]);
+    }
+
     /// The GX shaders parse and validate (what wgpu does at pipeline creation).
     #[test]
     fn shaders_validate() {

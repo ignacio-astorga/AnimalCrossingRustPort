@@ -90,6 +90,23 @@ pub fn disc_path() -> PathBuf {
 /// Build the console: load the DOL, the disc's FST/BI2 and the low-memory globals the IPL and
 /// apploader would normally set, then return the boot CPU context.
 pub fn boot() -> Ctx {
+    let path = disc_path();
+    let disc = match Disc::open(&path) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            gc_runtime::diag::log(format!("could not open disc image {}: {e} (set AC_DISC)", path.display()));
+            None
+        }
+    };
+    boot_console(disc)
+}
+
+/// Boot with a disc that the caller has already opened and verified.
+pub fn boot_with_disc(disc: Disc) -> Ctx {
+    boot_console(Some(disc))
+}
+
+fn boot_console(disc: Option<Disc>) -> Ctx {
     // Panics on guest threads would otherwise vanish; record them for ac_trace.log.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -107,14 +124,6 @@ pub fn boot() -> Ctx {
         (gc_runtime::REL_BASE, gc_runtime::hle::REL_IMAGE_SIZE, gc_runtime::hle::REL_BSS),
         "foresta.rel layout of the generated code and the runtime differ: rerun tools/gen_rust.py"
     );
-    let path = disc_path();
-    let disc = match Disc::open(&path) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            gc_runtime::diag::log(format!("could not open disc image {}: {e} (set AC_DISC)", path.display()));
-            None
-        }
-    };
     let m = Machine::new(table::REG_SPACE, dispatch, function_name, function_addr, disc);
     for (addr, bytes) in table::SECTIONS {
         m.load(*addr, bytes);
@@ -161,7 +170,10 @@ pub fn boot() -> Ctx {
         m.write_be(addr, 4, v);
     }
 
-    let hle: Vec<u32> = table::HLE.iter().map(|e| e.0).collect();
+    let mut hle: Vec<u32> = table::HLE.iter().map(|e| e.0).collect();
+    hle.extend(gc_runtime::view_options::HOOKS.iter().filter_map(|&(addr, name)| {
+        (function_name(addr) == Some(name)).then_some(addr)
+    }));
     install_hooks(&hle);
     gc_runtime::gx::start_gpu(m);
     gc_runtime::sched::start_idle(m);

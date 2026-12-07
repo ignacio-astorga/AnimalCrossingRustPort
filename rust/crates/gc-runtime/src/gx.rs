@@ -124,6 +124,10 @@ pub struct GpuVertex {
 pub struct Batch {
     pub key: u64,
     pub tev: Arc<TevState>,
+    /// Raw BP GEN_MODE cull bits. Lines and points always use zero.
+    pub cull: u32,
+    /// A screen-space rectangle covering the guest screen, such as a fade or menu backdrop.
+    pub fullscreen_overlay: bool,
     /// Each vertex of the batch's draws once; `indices` (into `verts`) lists the triangles in
     /// submission order (strips and fans share their vertices instead of repeating them).
     pub verts: Vec<GpuVertex>,
@@ -141,6 +145,12 @@ pub struct Batch {
     pub dbg_mtx: [f32; 12],
     pub dbg_view: [f32; 3],
     pub dbg_vtx: [u32; 6],
+}
+
+impl Batch {
+    pub fn is_orthographic(&self) -> bool {
+        self.proj[6].to_bits() != 0
+    }
 }
 
 pub struct Texture {
@@ -902,9 +912,9 @@ impl Gx {
     fn draw(&mut self, m: &Machine, cmd: u32, c: &[u8]) {
         let _t = crate::probe::Timer::new(&crate::probe::GX_DRAW_NS);
         let prim = cmd & 0xF8;
-        let genmode = self.bp[0x00];
-        if bits(genmode, 14, 2) == 3 {
-            return; // cull all
+        let cull = primitive_cull(prim, self.bp[0x00]);
+        if cull == 3 {
+            return;
         }
         let n = be16(c, 1) as usize;
         // Triangles the primitive produces (lines and points become quads, see below).
@@ -1092,6 +1102,7 @@ impl Gx {
         // Lines and points become screen-space quads of the line width / point size (BP 0x22, in
         // 1/6 pixel), as Dolphin's geometry shader draws them: a line widens along its minor axis
         // (a mostly horizontal line gets taller). The NES emulator draws every scanline this way.
+        let fullscreen_overlay = ortho && matches!(prim, 0x80 | 0x88 | 0x98 | 0xA0) && covers_screen(&out);
         let (prim, n) = if matches!(prim, 0xA8 | 0xB0 | 0xB8) {
             let lp = self.bp[0x22];
             let mut q = Vec::with_capacity(tris * 2);
@@ -1136,7 +1147,7 @@ impl Gx {
             (raw, mtx, view, m12, vtx)
         });
         let rect = self.pixel_rect(xoff, yoff);
-        if let Some(b) = self.batch_for(key, tev, rect) {
+        if let Some(b) = self.batch_for(key, tev, rect, cull, fullscreen_overlay) {
             if b.verts.is_empty() {
                 if let Some((raw, mtx, view, m12, vtx)) = dbg {
                     b.dbg_raw = raw;
@@ -1164,11 +1175,7 @@ impl Gx {
                         ix.extend_from_slice(&[v, v + 1, v + 2]);
                     }
                 }
-                0x98 => {
-                    for i in 2..n {
-                        ix.extend_from_slice(&[base + i - 2, base + i - 1, base + i]);
-                    }
-                }
+                0x98 => append_strip_indices(ix, base, n),
                 _ => {
                     for i in 2..n {
                         ix.extend_from_slice(&[base, base + i - 1, base + i]);
@@ -1216,18 +1223,22 @@ impl Gx {
         [x0, y0, x1.max(x0), y1.max(y0)]
     }
 
-    fn batch_for(&mut self, key: u64, tev: Arc<TevState>, rect: [u32; 4]) -> Option<&mut Batch> {
+    fn batch_for(&mut self, key: u64, tev: Arc<TevState>, rect: [u32; 4], cull: u32, fullscreen_overlay: bool) -> Option<&mut Batch> {
         if self.frame.verts >= MAX_FRAME_VERTS {
             return None;
         }
         // Never append across an EFB copy: the copy must see exactly the draws before it.
         let after_copy = self.frame.copies.last().is_some_and(|c| c.0 == self.frame.batches.len());
-        let reuse = !after_copy && self.frame.batches.last().is_some_and(|b| b.key == key && b.rect == rect);
+        let ortho = self.xf_reg[0x26] != 0;
+        let reuse = !after_copy && self.frame.batches.last().is_some_and(|b| {
+            b.key == key && b.rect == rect && b.cull == cull && b.is_orthographic() == ortho
+                && b.fullscreen_overlay == fullscreen_overlay
+        });
         if !reuse {
             if self.frame.batches.len() >= MAX_BATCHES {
                 return None;
             }
-            let mut b = Batch { key, tev, rect, ..Default::default() };
+            let mut b = Batch { key, tev, rect, cull, fullscreen_overlay, ..Default::default() };
             for i in 0..7 {
                 b.proj[i] = f32::from_bits(self.xf_reg[0x20 + i]);
             }
@@ -1481,6 +1492,90 @@ impl Gx {
         }
         self.tex_cache.insert(ck, (h64, key));
         Some(key)
+    }
+}
+
+// The 480-line display area may be inset in a 528-line EFB. Check all four
+// corners so rotated wipes, individual glyphs, and letterboxed menus stay distinct.
+fn covers_screen(vertices: &[GpuVertex]) -> bool {
+    if vertices.len() != 4 {
+        return false;
+    }
+    let mut corners = 0;
+    for v in vertices {
+        let [x, y, _, w] = v.pos;
+        if !w.is_finite() || w <= 0.0 {
+            return false;
+        }
+        let (x, y) = (x / w, y / w);
+        if !x.is_finite() || !y.is_finite() || x.abs() < 0.90 || y.abs() < 0.78 {
+            return false;
+        }
+        corners |= 1 << (u8::from(x > 0.0) + 2 * u8::from(y > 0.0));
+    }
+    corners == 0b1111
+}
+
+fn primitive_cull(prim: u32, gen_mode: u32) -> u32 {
+    if matches!(prim, 0xA8 | 0xB0 | 0xB8) {
+        0
+    } else {
+        bits(gen_mode, 14, 2)
+    }
+}
+
+fn append_strip_indices(indices: &mut Vec<u32>, base: u32, count: u32) {
+    for i in 2..count {
+        let (a, b) = (base + i - 2, base + i - 1);
+        // A strip alternates its first two vertices to keep the same winding.
+        let (a, b) = if i % 2 == 0 { (a, b) } else { (b, a) };
+        indices.extend_from_slice(&[a, b, base + i]);
+    }
+}
+
+#[cfg(test)]
+mod draw_tests {
+    use super::*;
+
+    #[test]
+    fn strip_preserves_winding_when_expanded() {
+        let mut indices = Vec::new();
+        append_strip_indices(&mut indices, 10, 5);
+        assert_eq!(indices, [10, 11, 12, 12, 11, 13, 12, 13, 14]);
+    }
+
+    #[test]
+    fn wide_overlay_distinguishes_fullscreen_rectangles_from_ui() {
+        let mut quad = [[-1.0, -0.9], [1.0, -0.9], [1.0, 0.9], [-1.0, 0.9]]
+            .map(|[x, y]| GpuVertex { pos: [x, y, 0.0, 1.0], ..GpuVertex::default() });
+        assert!(covers_screen(&quad));
+        quad[0].pos[0] = -0.5;
+        assert!(!covers_screen(&quad));
+    }
+
+    #[test]
+    fn different_projection_kinds_keep_separate_batches() {
+        let mut gx = Gx::default();
+        let tev = Arc::new(TevState::default());
+        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, false).unwrap();
+        gx.xf_reg[0x26] = 1;
+        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, false).unwrap();
+        gx.batch_for(1, tev, [0, 0, 10, 10], 0, false).unwrap();
+        assert_eq!(gx.frame.batches.len(), 2);
+        assert!(!gx.frame.batches[0].is_orthographic());
+        assert!(gx.frame.batches[1].is_orthographic());
+    }
+
+    #[test]
+    fn cull_mode_applies_only_to_polygons() {
+        for cull in 0..=3 {
+            for prim in [0x80, 0x88, 0x90, 0x98, 0xA0] {
+                assert_eq!(primitive_cull(prim, cull << 14), cull);
+            }
+            for prim in [0xA8, 0xB0, 0xB8] {
+                assert_eq!(primitive_cull(prim, cull << 14), 0);
+            }
+        }
     }
 }
 
@@ -1887,7 +1982,7 @@ impl GpuQueue {
     }
 }
 
-/// Start the GPU thread (owns the decoder state in `Hardware::gx`).
+/// Start the GPU thread with an exclusively owned decoder.
 pub fn start_gpu(m: &'static Machine) {
     std::thread::Builder::new()
         .name("ac-gpu".into())
@@ -1895,7 +1990,7 @@ pub fn start_gpu(m: &'static Machine) {
         .spawn(move || {
             crate::hostprof::register(crate::hostprof::GPU);
             let g = gpu();
-            let gx = &mut m.hw().gx;
+            let mut gx = Gx::default();
             let mut data = Vec::with_capacity(1 << 20);
             loop {
                 {

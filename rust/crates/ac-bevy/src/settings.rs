@@ -28,6 +28,21 @@ pub enum WindowKind {
     Fullscreen,
 }
 
+#[derive(Default, Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum Framing {
+    #[default]
+    Fit,
+    Fill,
+    Wide,
+}
+
+const CAMERA_ZOOM: &[u32] = &[75, 85, 100];
+
+const WINDOW_SIZES: &[(u32, u32)] = &[
+    (960, 720), (1080, 1080), (1280, 720), (1280, 960), (1920, 1080),
+    (2560, 1440), (3440, 1440), (3840, 2160),
+];
+
 #[derive(Serialize, Deserialize, Clone, Resource, ExtractResource, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -35,6 +50,12 @@ pub struct Settings {
     /// 0.0 ..= 1.5
     pub volume: f32,
     pub window: WindowKind,
+    pub window_size: (u32, u32),
+    pub framing: Framing,
+    /// Percentage of normal perspective magnification. Orthographic UI is unaffected.
+    pub camera_zoom: u32,
+    /// Use earlier outdoor streaming and reduce the acre camera offset in expanded views.
+    pub smooth_acres: bool,
     /// Display gamma applied to the final image (1.0 = as the console outputs it).
     pub gamma: f32,
     pub vsync: bool,
@@ -47,7 +68,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { version: 1, volume: 1.0, window: WindowKind::Windowed, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true }
+        Settings { version: 4, volume: 1.0, window: WindowKind::Windowed, window_size: (1280, 960), framing: Framing::Fit, camera_zoom: 100, smooth_acres: true, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true }
     }
 }
 
@@ -67,6 +88,13 @@ impl Settings {
         s.sanitized()
     }
     fn sanitized(mut self) -> Settings {
+        self.version = 4;
+        if !WINDOW_SIZES.contains(&self.window_size) {
+            self.window_size = Settings::default().window_size;
+        }
+        if !CAMERA_ZOOM.contains(&self.camera_zoom) {
+            self.camera_zoom = Settings::default().camera_zoom;
+        }
         self.volume = self.volume.clamp(0.0, 1.5);
         self.gamma = self.gamma.clamp(0.5, 2.0);
         self.internal_res = self.internal_res.clamp(1, 6);
@@ -102,7 +130,7 @@ pub struct MenuState {
     selected: usize,
 }
 
-const ITEMS: usize = 7;
+const ITEMS: usize = 11;
 
 pub fn setup(mut commands: Commands, settings: Res<Settings>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
     commands.spawn((
@@ -112,8 +140,8 @@ pub fn setup(mut commands: Commands, settings: Res<Settings>, mut windows: Query
         BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.85)),
         Node {
             position_type: PositionType::Absolute,
-            top: Val::Percent(30.0),
-            left: Val::Percent(30.0),
+            top: Val::Percent(8.0),
+            left: Val::Percent(8.0),
             padding: UiRect::all(Val::Px(16.0)),
             ..default()
         },
@@ -137,6 +165,7 @@ pub fn menu(
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let mut changed = false;
+    let original_size = settings.window_size;
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     if keys.just_pressed(KeyCode::F11) || (alt && keys.just_pressed(KeyCode::Enter)) {
         settings.window = if settings.window == WindowKind::Windowed { WindowKind::Borderless } else { WindowKind::Windowed };
@@ -157,7 +186,7 @@ pub fn menu(
             }
             let dir = keys.just_pressed(KeyCode::ArrowRight) as i32 - keys.just_pressed(KeyCode::ArrowLeft) as i32;
             let enter = keys.just_pressed(KeyCode::Enter) && !alt;
-            if dir != 0 || (state.selected == ITEMS - 1 && enter) {
+            if (dir != 0 && state.selected != ITEMS - 1) || (state.selected == ITEMS - 1 && enter) {
                 let s = &mut *settings;
                 match state.selected {
                     0 => s.volume = ((s.volume + 0.05 * dir as f32) * 20.0).round() / 20.0,
@@ -169,7 +198,21 @@ pub fn menu(
                     2 => s.gamma = ((s.gamma + 0.05 * dir as f32) * 20.0).round() / 20.0,
                     3 => s.vsync = !s.vsync,
                     4 => s.internal_res = (s.internal_res as i32 + dir).clamp(1, 6) as u32,
-                    5 => s.show_fps = !s.show_fps,
+                    5 => {
+                        let i = WINDOW_SIZES.iter().position(|size| *size == s.window_size).unwrap_or(0) as i32;
+                        s.window_size = WINDOW_SIZES[(i + dir).rem_euclid(WINDOW_SIZES.len() as i32) as usize];
+                    }
+                    6 => {
+                        let order = [Framing::Fit, Framing::Fill, Framing::Wide];
+                        let i = order.iter().position(|mode| *mode == s.framing).unwrap_or(0) as i32;
+                        s.framing = order[(i + dir).rem_euclid(order.len() as i32) as usize];
+                    }
+                    7 => {
+                        let i = CAMERA_ZOOM.iter().position(|zoom| *zoom == s.camera_zoom).unwrap_or(2) as i32;
+                        s.camera_zoom = CAMERA_ZOOM[(i + dir).clamp(0, CAMERA_ZOOM.len() as i32 - 1) as usize];
+                    }
+                    8 => s.smooth_acres = !s.smooth_acres,
+                    9 => s.show_fps = !s.show_fps,
                     _ => *s = Settings::default(),
                 }
                 *s = s.clone().sanitized();
@@ -181,9 +224,17 @@ pub fn menu(
                 format!("Gamma         < {:.2} >", settings.gamma),
                 format!("VSync         < {} >", if settings.vsync { "On" } else { "Off" }),
                 format!(
-                    "Anti-aliasing < {}x internal resolution ({}x{}) >",
+                    "Internal resolution < {}x (up to {}x{}) >",
                     settings.internal_res, 640 * settings.internal_res, 528 * settings.internal_res
                 ),
+                format!("Window size   < {} × {} >", settings.window_size.0, settings.window_size.1),
+                format!("Framing       < {} >", match settings.framing {
+                    Framing::Fit => "Fit 4:3",
+                    Framing::Fill => "Fill (crops edges)",
+                    Framing::Wide => "Wide FOV (experimental)",
+                }),
+                format!("Camera zoom   < {}% >", settings.camera_zoom),
+                format!("Smooth acres  < {} >", if settings.smooth_acres { "On" } else { "Off" }),
                 format!("FPS counter   < {} >", if settings.show_fps { "On" } else { "Off" }),
                 "Reset to defaults  [Enter]".to_string(),
             ];
@@ -201,8 +252,13 @@ pub fn menu(
         VOLUME.store(settings.volume.to_bits(), Relaxed);
         if let Ok(mut w) = windows.single_mut() {
             let mode = settings.window_mode();
+            let returned_to_window = w.mode != mode && mode == WindowMode::Windowed;
             if w.mode != mode {
                 w.mode = mode;
+            }
+            if mode == WindowMode::Windowed && (returned_to_window || settings.window_size != original_size) {
+                let (width, height) = settings.window_size;
+                w.resolution.set_physical_resolution(width, height);
             }
             let pm = settings.present_mode();
             if w.present_mode != pm {

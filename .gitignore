@@ -10,6 +10,10 @@
 
 # Ghidra C projection
 /src/
+/extracted/
+/export/
+*.gpr
+*.rep/
 
 # Generated Rust: the 48 recompiled crates, the memory image and the dispatch table,
 # plus the generated workspace / ac-recomp manifests (written by tools/gen_rust.py)
@@ -22,9 +26,33 @@
 
 # Build output and runtime files
 /rust/target/
+/dist/
+/AnimalCrossing
+/packaging/AnimalCrossing
 memcard/
+savegames/
+*.bin
+*.[eE][xX][eE]
+*.[iI][sS][oO]
+*.[cC][iI][sS][oO]
+*.[gG][cC][mM]
+*.[dD][oO][lL]
+*.[rR][eE][lL]
+*.[sS][zZ][sS]
+*.[gG][cC][iI]
+*.[sS][aA][vV]
+*.[rR][aA][wW]
+*.zip
+*.7z
+*.tar.gz
+controls.json
+settings.json
+pipelines.json
 *.log
 *.txt
 !/rust/crates/**/*.txt
 *.png
 __pycache__/
+.game-*.part
+/textures/packs/4k/*
+!/textures/packs/4k/README.md

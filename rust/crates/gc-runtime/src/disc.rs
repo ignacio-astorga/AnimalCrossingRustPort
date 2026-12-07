@@ -21,6 +21,12 @@ impl Disc {
         let ciso = if &hdr[..4] == b"CISO" {
             file.read_exact(&mut hdr[8..])?;
             let bs = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as u64;
+            if bs == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "CISO block size is zero",
+                ));
+            }
             let mut n = 0;
             let map = hdr[8..]
                 .iter()

@@ -1,4 +1,4 @@
-//! Bevy 3D host for the recompiled BMX XXX executable.
+//! Bevy 3D host for the recompiled Animal Crossing executable.
 //!
 //! The recompiled game runs on its own threads (one host thread per guest OS thread). Every
 //! frame the game finishes on its GX pipe is decoded by `gc_runtime::gx` into clip-space
@@ -12,6 +12,7 @@
 
 mod gxrender;
 mod input;
+mod launch;
 mod settings;
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -40,7 +41,15 @@ struct StatusText;
 struct PendingLink(Option<(Arc<FrameShared>, Arc<pad::PadShared>)>);
 
 fn main() {
-    let mut cpu = ac_recomp::boot();
+    let disc = match launch::disc() {
+        Ok(Some(disc)) => disc,
+        Ok(None) => return,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    let mut cpu = ac_recomp::boot_with_disc(disc);
     let m = gc_runtime::machine();
     let (frames, pad, audio) = (m.frames.clone(), m.pad.clone(), m.audio.clone());
     std::thread::Builder::new()
@@ -50,12 +59,13 @@ fn main() {
         .expect("spawn cpu thread");
     start_audio(audio);
 
+    let settings = settings::Settings::load();
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::BLACK))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Animal Crossing (AnimalCrossingRustPort)".into(),
-                resolution: (1280, 960).into(),
+                resolution: settings.window_size.into(),
                 ..default()
             }),
             ..default()
@@ -64,7 +74,7 @@ fn main() {
         .insert_resource(gxrender::GxLink(frames.clone()))
         .insert_resource(PendingLink(Some((frames, pad.clone()))))
         .insert_resource(input::Input::new(pad.clone()))
-        .insert_resource(settings::Settings::load())
+        .insert_resource(settings)
         .init_resource::<settings::MenuState>()
         .add_systems(Startup, (setup, input::setup_menu, settings::setup, settings::setup_fps))
         .add_systems(Update, (show_frame, input::read_input, input::menu, settings::menu, fps_counter, update_status, toggle_overlay, probe_exit, timed_screenshots))

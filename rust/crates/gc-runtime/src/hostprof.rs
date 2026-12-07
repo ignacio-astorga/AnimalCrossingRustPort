@@ -31,7 +31,10 @@ pub fn register(guest: u32) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // SAFETY: GetCurrentThreadId takes no arguments or pointers.
         let tid = unsafe { GetCurrentThreadId() };
+        // SAFETY: GetCurrentThread returns a pseudohandle that SetThreadPriority uses
+        // immediately on the same thread. THREAD_PRIORITY_ABOVE_NORMAL is a documented priority.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
         st().lock().unwrap().tids.insert(guest, tid);
     }
