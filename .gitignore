@@ -28,3 +28,7 @@ memcard/
 !/rust/crates/**/*.txt
 *.png
 __pycache__/
+game.iso
+.game-*.part
+/textures/packs/4k/*
+!/textures/packs/4k/README.md

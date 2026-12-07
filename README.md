@@ -8,10 +8,10 @@ Necesitas una imagen de tu disco `GAFE01`. Los ejecutables de esta compilación 
 
 | Plataforma | Abrir el juego | Estado de verificación |
 |---|---|---|
-| **Linux x86-64** | Ejecuta `./Jugar.sh "/ruta/a/Animal Crossing.iso"` | Fedora 45. Arrancó, recibió entrada y llegó al diálogo inicial de K.K. |
-| **Windows x86-64** | Arrastra la imagen sobre `Jugar.cmd` | El ejecutable llegó al diálogo inicial de K.K. bajo Wine en un escritorio virtual. Prueba en Windows nativo pendiente. |
+| **Linux x86-64** | Ejecuta `./Jugar.sh` desde una sesión gráfica con Zenity. También admite una ruta como argumento. | Fedora 45. |
+| **Windows x86-64** | Abre `Jugar.cmd` o arrastra tu imagen sobre el lanzador. | Compilación de Windows probada bajo Wine. Prueba nativa pendiente. |
 
-También puedes llamar a `AnimalCrossing` o `AnimalCrossing.exe` con la ruta de la imagen, ponerla como `game.iso` junto al ejecutable o indicar su ruta en `AC_DISC`. Usa `--check-disc` antes de la ruta para comprobar la edición y la tabla de archivos sin abrir el juego.
+Al abrir sin argumentos, el port comprueba `game.iso` y busca imágenes compatibles junto al ejecutable y en la carpeta desde la que lo abriste. Si falta la imagen o hay varias compatibles, abre un selector. Tras validar la imagen elegida, intenta copiarla como `game.iso` junto al ejecutable. Conserva un `game.iso` existente y usa la ruta de origen si la copia falla. También puedes pasar la ruta o indicar `AC_DISC`. `--check-disc` realiza la comprobación sin abrir el juego ni copiar archivos.
 
 El build Linux de referencia requiere **glibc 2.44**, ALSA, Wayland, udev y un controlador gráfico compatible. Para una distro con glibc anterior, compila en esa distro o en un entorno con una base compatible. En Windows se requiere un controlador compatible con Direct3D 12 o Vulkan. Consulta [la guía del paquete](packaging/LEEME.md) para ver los comandos de lanzamiento.
 
@@ -27,6 +27,12 @@ El build Linux de referencia requiere **glibc 2.44**, ALSA, Wayland, udev y un c
 | Ver diagnóstico | F1 |
 
 Los lanzadores abren el juego desde el directorio del paquete. Allí se crea `memcard/slotA.bin`; conserva ese archivo al actualizar. El port guarda los controles y ajustes en la carpeta de configuración del usuario. Puedes sobrescribir las rutas mediante `AC_MEMCARD`, `AC_CONTROLS` y `AC_SETTINGS`.
+
+### Pantalla y gráficos
+
+Abre **P** y usa las flechas. **Window size** cambia el tamaño de ventana, con opciones 1:1, 4:3, 16:9 y ultrawide. En pantalla completa se usa el modo actual del monitor. **Internal resolution** cambia la escala de renderizado de 1× a 6×. **Fit 4:3** conserva la imagen completa y sus proporciones. **Fill** llena la pantalla mediante un recorte centrado del encuadre original. Los presets de ventana no amplían el campo de visión.
+
+El [directorio de texturas 4K](textures/packs/4k/README.md) reserva la estructura de trabajo para el futuro cargador. El [diseño de multijugador](docs/multijugador.md) describe el cooperativo local, la pantalla dividida y las visitas P2P.
 
 ## Cambios del fork
 

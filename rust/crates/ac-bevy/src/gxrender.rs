@@ -11,7 +11,7 @@
 //! * at each copy the EFB rectangle is converted (copy format, colour or Z source, 2×2 box
 //!   filter, intensity) into a texture kept per destination address, which draws referencing
 //!   that address sample (`gx_copy.wgsl`); a copy with the clear bit then clears the rectangle;
-//! * the XFB copy is what the window shows (`gx_blit.wgsl`), letterboxed to 4:3.
+//! * the XFB copy is fitted or cropped to the window without stretching (`gx_blit.wgsl`).
 //!
 //! Runs in the render world as part of the camera's Core3d schedule, before the UI pass, so
 //! the overlay text still draws on top.
@@ -22,6 +22,7 @@ use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::ViewTarget;
 use bevy::render::RenderApp;
+use crate::settings::Framing;
 use gc_runtime::gx::{Frame, FrameShared, TevState, RT_TAG};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -58,6 +59,21 @@ const VERTEX_FLOATS: usize = 28;
 const _: () = assert!(std::mem::size_of::<gc_runtime::gx::GpuVertex>() == VERTEX_FLOATS * 4);
 const EFB_COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const EFB_DEPTH: TextureFormat = TextureFormat::Depth32Float;
+
+fn output_geometry(width: f32, height: f32, framing: Framing) -> ([f32; 4], [f32; 2]) {
+    const ASPECT: f32 = 4.0 / 3.0;
+    match framing {
+        Framing::Fit => {
+            let w = width.min(height * ASPECT);
+            let h = height.min(width / ASPECT);
+            ([(width - w) / 2.0, (height - h) / 2.0, w, h], [1.0, 1.0])
+        }
+        Framing::Fill => (
+            [0.0, 0.0, width, height],
+            [(width / (height * ASPECT)).min(1.0), (height * ASPECT / width).min(1.0)],
+        ),
+    }
+}
 
 struct Target {
     _tex: Texture,
@@ -937,9 +953,11 @@ impl Gpu {
     }
 
     /// Show the XFB in the window (4:3, letterboxed).
-    fn blit(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, target: &ViewTarget, gamma: f32) {
-        let disp: Vec<u8> = [gamma, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        queue.write_buffer(&self.display_buf, 0, &disp);
+    fn blit(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, target: &ViewTarget, gamma: f32, framing: Framing) {
+        let size = target.main_texture().size();
+        let ([x, y, w, h], [u, v]) = output_geometry(size.width as f32, size.height as f32, framing);
+        let disp = [gamma, u, v, 0.0].map(f32::to_le_bytes);
+        queue.write_buffer(&self.display_buf, 0, disp.as_flattened());
         let format = target.main_texture_format();
         if !self.blit_pipelines.contains_key(&format) {
             let p = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -972,9 +990,6 @@ impl Gpu {
                 ],
             }));
         }
-        let size = target.main_texture().size();
-        let (w, h) = (size.width as f32, size.height as f32);
-        let (vw, vh) = if w / h > 4.0 / 3.0 { (h * 4.0 / 3.0, h) } else { (w, w * 3.0 / 4.0) };
         let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
             label: Some("gx_blit"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -988,7 +1003,7 @@ impl Gpu {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_viewport((w - vw) / 2.0, (h - vh) / 2.0, vw, vh, 0.0, 1.0);
+        pass.set_viewport(x, y, w, h, 0.0, 1.0);
         pass.set_pipeline(&self.blit_pipelines[&format]);
         pass.set_bind_group(0, self.blit_group.as_ref().unwrap(), &[]);
         pass.draw(0..3, 0..1);
@@ -1016,12 +1031,29 @@ fn gx_pass(
         let scale = settings.as_ref().map_or(1, |s| s.internal_res);
         gpu.render_frame(device, &queue, ctx.command_encoder(), &link.0, &f, scale);
     }
-    let gamma = settings.map_or(1.0, |s| s.gamma);
-    gpu.blit(device, &queue, ctx.command_encoder(), target, gamma);
+    let (gamma, framing) = settings.as_ref().map_or((1.0, Framing::Fit), |s| (s.gamma, s.framing));
+    gpu.blit(device, &queue, ctx.command_encoder(), target, gamma, framing);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Framing, output_geometry};
+
+    #[test]
+    fn fit_preserves_the_full_console_image_on_square_and_ultrawide_displays() {
+        assert_eq!(output_geometry(1080.0, 1080.0, Framing::Fit), ([0.0, 135.0, 1080.0, 810.0], [1.0, 1.0]));
+        assert_eq!(output_geometry(3440.0, 1440.0, Framing::Fit), ([760.0, 0.0, 1920.0, 1440.0], [1.0, 1.0]));
+    }
+
+    #[test]
+    fn fill_crops_only_the_axis_that_would_otherwise_be_letterboxed() {
+        let (_, square) = output_geometry(1080.0, 1080.0, Framing::Fill);
+        assert_eq!(square, [0.75, 1.0]);
+        let (viewport, wide) = output_geometry(3440.0, 1440.0, Framing::Fill);
+        assert_eq!(viewport, [0.0, 0.0, 3440.0, 1440.0]);
+        assert_eq!(wide, [1.0, 1920.0 / 3440.0]);
+    }
+
     /// The GX shaders parse and validate (what wgpu does at pipeline creation).
     #[test]
     fn shaders_validate() {

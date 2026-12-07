@@ -59,12 +59,13 @@ fn main() {
         .expect("spawn cpu thread");
     start_audio(audio);
 
+    let settings = settings::Settings::load();
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::BLACK))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Animal Crossing (AnimalCrossingRustPort)".into(),
-                resolution: (1280, 960).into(),
+                resolution: settings.window_size.into(),
                 ..default()
             }),
             ..default()
@@ -73,7 +74,7 @@ fn main() {
         .insert_resource(gxrender::GxLink(frames.clone()))
         .insert_resource(PendingLink(Some((frames, pad.clone()))))
         .insert_resource(input::Input::new(pad.clone()))
-        .insert_resource(settings::Settings::load())
+        .insert_resource(settings)
         .init_resource::<settings::MenuState>()
         .add_systems(Startup, (setup, input::setup_menu, settings::setup, settings::setup_fps))
         .add_systems(Update, (show_frame, input::read_input, input::menu, settings::menu, fps_counter, update_status, toggle_overlay, probe_exit, timed_screenshots))

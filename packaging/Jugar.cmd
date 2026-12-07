@@ -1,5 +1,6 @@
 @echo off
 setlocal
+set "AC_LAUNCH_DIR=%CD%"
 set "disc=%~f1"
 pushd "%~dp0" || exit /b 2
 if not defined disc (

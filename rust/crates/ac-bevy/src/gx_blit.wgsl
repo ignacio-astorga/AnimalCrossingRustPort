@@ -16,7 +16,7 @@ fn vs_full(@builtin(vertex_index) i: u32) -> FullOut {
 
 @group(0) @binding(0) var xfb: texture_2d<f32>;
 @group(0) @binding(1) var xfb_samp: sampler;
-// x = display gamma (1.0 = unchanged)
+// x = display gamma. yz = visible fraction of the XFB along each axis.
 @group(0) @binding(2) var<uniform> disp: vec4<f32>;
 
 fn graded(c: vec3<f32>) -> vec3<f32> {
@@ -26,7 +26,8 @@ fn graded(c: vec3<f32>) -> vec3<f32> {
 // Downsampling the supersampled frame: four bilinear taps spread over the output pixel's
 // footprint (a box filter over ~4x4 source pixels), which turns the higher internal
 // resolution into smooth, anti-aliased edges.
-fn resolve(uv: vec2<f32>) -> vec3<f32> {
+fn resolve(window_uv: vec2<f32>) -> vec3<f32> {
+    let uv = (window_uv - vec2<f32>(0.5)) * disp.yz + vec2<f32>(0.5);
     let q = fwidth(uv) * 0.25;
     return (textureSample(xfb, xfb_samp, uv + vec2<f32>(-q.x, -q.y)).rgb
           + textureSample(xfb, xfb_samp, uv + vec2<f32>(q.x, -q.y)).rgb
