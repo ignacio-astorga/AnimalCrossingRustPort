@@ -145,6 +145,12 @@ pub struct Batch {
     pub dbg_vtx: [u32; 6],
 }
 
+impl Batch {
+    pub fn is_orthographic(&self) -> bool {
+        self.proj[6].to_bits() != 0
+    }
+}
+
 pub struct Texture {
     pub width: u32,
     pub height: u32,
@@ -1220,7 +1226,10 @@ impl Gx {
         }
         // Never append across an EFB copy: the copy must see exactly the draws before it.
         let after_copy = self.frame.copies.last().is_some_and(|c| c.0 == self.frame.batches.len());
-        let reuse = !after_copy && self.frame.batches.last().is_some_and(|b| b.key == key && b.rect == rect && b.cull == cull);
+        let ortho = self.xf_reg[0x26] != 0;
+        let reuse = !after_copy && self.frame.batches.last().is_some_and(|b| {
+            b.key == key && b.rect == rect && b.cull == cull && b.is_orthographic() == ortho
+        });
         if !reuse {
             if self.frame.batches.len() >= MAX_BATCHES {
                 return None;
@@ -1508,6 +1517,19 @@ mod draw_tests {
         let mut indices = Vec::new();
         append_strip_indices(&mut indices, 10, 5);
         assert_eq!(indices, [10, 11, 12, 12, 11, 13, 12, 13, 14]);
+    }
+
+    #[test]
+    fn different_projection_kinds_keep_separate_batches() {
+        let mut gx = Gx::default();
+        let tev = Arc::new(TevState::default());
+        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0).unwrap();
+        gx.xf_reg[0x26] = 1;
+        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0).unwrap();
+        gx.batch_for(1, tev, [0, 0, 10, 10], 0).unwrap();
+        assert_eq!(gx.frame.batches.len(), 2);
+        assert!(!gx.frame.batches[0].is_orthographic());
+        assert!(gx.frame.batches[1].is_orthographic());
     }
 
     #[test]

@@ -33,7 +33,10 @@ pub enum Framing {
     #[default]
     Fit,
     Fill,
+    Wide,
 }
+
+const CAMERA_ZOOM: &[u32] = &[75, 85, 100];
 
 const WINDOW_SIZES: &[(u32, u32)] = &[
     (960, 720), (1080, 1080), (1280, 720), (1280, 960), (1920, 1080),
@@ -49,6 +52,8 @@ pub struct Settings {
     pub window: WindowKind,
     pub window_size: (u32, u32),
     pub framing: Framing,
+    /// Percentage of normal perspective magnification. Orthographic UI is unaffected.
+    pub camera_zoom: u32,
     /// Display gamma applied to the final image (1.0 = as the console outputs it).
     pub gamma: f32,
     pub vsync: bool,
@@ -61,7 +66,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { version: 2, volume: 1.0, window: WindowKind::Windowed, window_size: (1280, 960), framing: Framing::Fit, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true }
+        Settings { version: 3, volume: 1.0, window: WindowKind::Windowed, window_size: (1280, 960), framing: Framing::Fit, camera_zoom: 100, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true }
     }
 }
 
@@ -81,9 +86,12 @@ impl Settings {
         s.sanitized()
     }
     fn sanitized(mut self) -> Settings {
-        self.version = 2;
+        self.version = 3;
         if !WINDOW_SIZES.contains(&self.window_size) {
             self.window_size = Settings::default().window_size;
+        }
+        if !CAMERA_ZOOM.contains(&self.camera_zoom) {
+            self.camera_zoom = Settings::default().camera_zoom;
         }
         self.volume = self.volume.clamp(0.0, 1.5);
         self.gamma = self.gamma.clamp(0.5, 2.0);
@@ -120,7 +128,7 @@ pub struct MenuState {
     selected: usize,
 }
 
-const ITEMS: usize = 9;
+const ITEMS: usize = 10;
 
 pub fn setup(mut commands: Commands, settings: Res<Settings>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
     commands.spawn((
@@ -192,8 +200,16 @@ pub fn menu(
                         let i = WINDOW_SIZES.iter().position(|size| *size == s.window_size).unwrap_or(0) as i32;
                         s.window_size = WINDOW_SIZES[(i + dir).rem_euclid(WINDOW_SIZES.len() as i32) as usize];
                     }
-                    6 => s.framing = if s.framing == Framing::Fit { Framing::Fill } else { Framing::Fit },
-                    7 => s.show_fps = !s.show_fps,
+                    6 => {
+                        let order = [Framing::Fit, Framing::Fill, Framing::Wide];
+                        let i = order.iter().position(|mode| *mode == s.framing).unwrap_or(0) as i32;
+                        s.framing = order[(i + dir).rem_euclid(order.len() as i32) as usize];
+                    }
+                    7 => {
+                        let i = CAMERA_ZOOM.iter().position(|zoom| *zoom == s.camera_zoom).unwrap_or(2) as i32;
+                        s.camera_zoom = CAMERA_ZOOM[(i + dir).clamp(0, CAMERA_ZOOM.len() as i32 - 1) as usize];
+                    }
+                    8 => s.show_fps = !s.show_fps,
                     _ => *s = Settings::default(),
                 }
                 *s = s.clone().sanitized();
@@ -212,7 +228,9 @@ pub fn menu(
                 format!("Framing       < {} >", match settings.framing {
                     Framing::Fit => "Fit 4:3",
                     Framing::Fill => "Fill (crops edges)",
+                    Framing::Wide => "Wide FOV (experimental)",
                 }),
+                format!("Camera zoom   < {}% >", settings.camera_zoom),
                 format!("FPS counter   < {} >", if settings.show_fps { "On" } else { "Off" }),
                 "Reset to defaults  [Enter]".to_string(),
             ];

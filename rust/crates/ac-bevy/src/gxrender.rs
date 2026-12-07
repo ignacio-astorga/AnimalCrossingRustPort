@@ -47,9 +47,10 @@ impl Plugin for GxRenderPlugin {
 struct GxState {
     gpu: Option<Gpu>,
     shown: u64,
+    shown_aspect: Option<f32>,
 }
 
-const TEV_UNIFORM_SIZE: u64 = 624;
+const TEV_UNIFORM_SIZE: u64 = 640;
 const TEV_STRIDE: u64 = 768;
 const COPY_UNIFORM_SIZE: u64 = 80;
 const COPY_STRIDE: u64 = 256;
@@ -59,20 +60,34 @@ const VERTEX_FLOATS: usize = 28;
 const _: () = assert!(std::mem::size_of::<gc_runtime::gx::GpuVertex>() == VERTEX_FLOATS * 4);
 const EFB_COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const EFB_DEPTH: TextureFormat = TextureFormat::Depth32Float;
+const CONSOLE_ASPECT: f32 = 4.0 / 3.0;
+const MAX_WIDE_ASPECT: f32 = 2.5;
 
-fn output_geometry(width: f32, height: f32, framing: Framing) -> ([f32; 4], [f32; 2]) {
-    const ASPECT: f32 = 4.0 / 3.0;
+fn presentation_aspect(width: f32, height: f32, framing: Framing) -> f32 {
+    if framing == Framing::Wide {
+        (width / height).clamp(CONSOLE_ASPECT, MAX_WIDE_ASPECT)
+    } else {
+        CONSOLE_ASPECT
+    }
+}
+
+fn output_geometry(width: f32, height: f32, framing: Framing, aspect: f32) -> ([f32; 4], [f32; 2]) {
     match framing {
-        Framing::Fit => {
-            let w = width.min(height * ASPECT);
-            let h = height.min(width / ASPECT);
+        Framing::Fit | Framing::Wide => {
+            let w = width.min(height * aspect);
+            let h = height.min(width / aspect);
             ([(width - w) / 2.0, (height - h) / 2.0, w, h], [1.0, 1.0])
         }
         Framing::Fill => (
             [0.0, 0.0, width, height],
-            [(width / (height * ASPECT)).min(1.0), (height * ASPECT / width).min(1.0)],
+            [(width / (height * aspect)).min(1.0), (height * aspect / width).min(1.0)],
         ),
     }
+}
+
+fn camera_clip_scale(aspect: f32, zoom: f32, orthographic: bool) -> [f32; 2] {
+    let x = CONSOLE_ASPECT / aspect;
+    if orthographic { [x, 1.0] } else { [x * zoom, zoom] }
 }
 
 struct Target {
@@ -246,7 +261,7 @@ fn color_target(blend: u32) -> ColorTargetState {
     ColorTargetState { format: EFB_COLOR, blend: state, write_mask }
 }
 
-fn tev_bytes(t: &TevState) -> Vec<u8> {
+fn tev_bytes(t: &TevState, clip_scale: [f32; 2]) -> Vec<u8> {
     let mut b = Vec::with_capacity(TEV_STRIDE as usize);
     for st in &t.stages {
         for v in st {
@@ -266,6 +281,9 @@ fn tev_bytes(t: &TevState) -> Vec<u8> {
         b.extend_from_slice(&v.to_le_bytes());
     }
     for v in t.ind.iter().chain(t.ind_cmd.iter()).chain(t.ind_mtx.iter()) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [clip_scale[0], clip_scale[1], 0.0, 0.0] {
         b.extend_from_slice(&v.to_le_bytes());
     }
     debug_assert_eq!(b.len() as u64, TEV_UNIFORM_SIZE);
@@ -727,7 +745,7 @@ impl Gpu {
     /// Replay one GX frame: draws, EFB copies, clears; ends with the XFB updated.
     /// `scale`: internal resolution multiplier (the EFB and every copy are rendered that many
     /// times larger than the console's 640x528 and downsampled for display: supersampling).
-    fn render_frame(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, frames: &FrameShared, f: &Frame, scale: u32) {
+    fn render_frame(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, frames: &FrameShared, f: &Frame, scale: u32, camera: (f32, f32)) {
         self.tick += 1;
         if self.tick % 60 == 0 {
             let cutoff = self.tick.saturating_sub(600);
@@ -786,7 +804,9 @@ impl Gpu {
             verts.extend_from_slice(&b.verts);
             indices.extend_from_slice(&b.indices);
             ranges.push((start..indices.len() as u32, base));
-            tev.extend_from_slice(&tev_bytes(&b.tev));
+            let (aspect, zoom) = camera;
+            let orthographic = b.is_orthographic();
+            tev.extend_from_slice(&tev_bytes(&b.tev, camera_clip_scale(aspect, zoom, orthographic)));
         }
         let vbytes = verts.len() * VERTEX_FLOATS * 4;
         Self::ensure_buffer(device, &mut self.vertex_buf, vbytes as u64, BufferUsages::VERTEX, "gx_vertices");
@@ -899,7 +919,13 @@ impl Gpu {
             for i in next..end.min(f.batches.len()) {
                 let b = &f.batches[i];
                 let (r, base) = &ranges[i];
-                let [x0, y0, x1, y1] = b.rect.map(|v| v * scale);
+                let [mut x0, y0, mut x1, y1] = b.rect.map(|v| v * scale);
+                if b.is_orthographic() && camera.0 > CONSOLE_ASPECT {
+                    let center = efb_size.0 as f32 / 2.0;
+                    let horizontal = CONSOLE_ASPECT / camera.0;
+                    x0 = (center + (x0 as f32 - center) * horizontal).floor() as u32;
+                    x1 = (center + (x1 as f32 - center) * horizontal).ceil() as u32;
+                }
                 let (x1, y1) = (x1.min(efb_size.0), y1.min(efb_size.1));
                 if r.is_empty() || x1 <= x0 || y1 <= y0 {
                     continue;
@@ -953,9 +979,9 @@ impl Gpu {
     }
 
     /// Show the XFB in the window (4:3, letterboxed).
-    fn blit(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, target: &ViewTarget, gamma: f32, framing: Framing) {
+    fn blit(&mut self, device: &Device, queue: &Queue, enc: &mut CommandEncoder, target: &ViewTarget, gamma: f32, framing: Framing, aspect: f32) {
         let size = target.main_texture().size();
-        let ([x, y, w, h], [u, v]) = output_geometry(size.width as f32, size.height as f32, framing);
+        let ([x, y, w, h], [u, v]) = output_geometry(size.width as f32, size.height as f32, framing, aspect);
         let disp = [gamma, u, v, 0.0].map(f32::to_le_bytes);
         queue.write_buffer(&self.display_buf, 0, disp.as_flattened());
         let format = target.main_texture_format();
@@ -1022,36 +1048,54 @@ fn gx_pass(
     let target = view.into_inner();
     let Some(link) = link else { return };
     let device = device.wgpu_device();
-    let GxState { gpu, shown } = &mut *st;
+    let GxState { gpu, shown, shown_aspect } = &mut *st;
     let gpu = gpu.get_or_insert_with(|| Gpu::new(device, &queue));
+    let (gamma, framing, zoom) = settings.as_ref().map_or((1.0, Framing::Fit, 1.0), |s| {
+        (s.gamma, s.framing, s.camera_zoom as f32 / 100.0)
+    });
+    let size = target.main_texture().size();
+    let aspect = presentation_aspect(size.width as f32, size.height as f32, framing);
     let n = link.0.count();
     if n != *shown {
         *shown = n;
+        *shown_aspect = Some(aspect);
         let f = link.0.latest();
         let scale = settings.as_ref().map_or(1, |s| s.internal_res);
-        gpu.render_frame(device, &queue, ctx.command_encoder(), &link.0, &f, scale);
+        gpu.render_frame(device, &queue, ctx.command_encoder(), &link.0, &f, scale, (aspect, zoom));
     }
-    let (gamma, framing) = settings.as_ref().map_or((1.0, Framing::Fit), |s| (s.gamma, s.framing));
-    gpu.blit(device, &queue, ctx.command_encoder(), target, gamma, framing);
+    gpu.blit(device, &queue, ctx.command_encoder(), target, gamma, framing, shown_aspect.unwrap_or(aspect));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Framing, output_geometry};
+    use super::{CONSOLE_ASPECT, Framing, camera_clip_scale, output_geometry, presentation_aspect};
 
     #[test]
     fn fit_preserves_the_full_console_image_on_square_and_ultrawide_displays() {
-        assert_eq!(output_geometry(1080.0, 1080.0, Framing::Fit), ([0.0, 135.0, 1080.0, 810.0], [1.0, 1.0]));
-        assert_eq!(output_geometry(3440.0, 1440.0, Framing::Fit), ([760.0, 0.0, 1920.0, 1440.0], [1.0, 1.0]));
+        assert_eq!(output_geometry(1080.0, 1080.0, Framing::Fit, CONSOLE_ASPECT), ([0.0, 135.0, 1080.0, 810.0], [1.0, 1.0]));
+        assert_eq!(output_geometry(3440.0, 1440.0, Framing::Fit, CONSOLE_ASPECT), ([760.0, 0.0, 1920.0, 1440.0], [1.0, 1.0]));
     }
 
     #[test]
     fn fill_crops_only_the_axis_that_would_otherwise_be_letterboxed() {
-        let (_, square) = output_geometry(1080.0, 1080.0, Framing::Fill);
+        let (_, square) = output_geometry(1080.0, 1080.0, Framing::Fill, CONSOLE_ASPECT);
         assert_eq!(square, [0.75, 1.0]);
-        let (viewport, wide) = output_geometry(3440.0, 1440.0, Framing::Fill);
+        let (viewport, wide) = output_geometry(3440.0, 1440.0, Framing::Fill, CONSOLE_ASPECT);
         assert_eq!(viewport, [0.0, 0.0, 3440.0, 1440.0]);
         assert_eq!(wide, [1.0, 1920.0 / 3440.0]);
+    }
+
+    #[test]
+    fn wide_projects_more_world_without_cropping_the_xfb() {
+        let aspect = presentation_aspect(3440.0, 1440.0, Framing::Wide);
+        let (viewport, sample) = output_geometry(3440.0, 1440.0, Framing::Wide, aspect);
+        assert!((viewport[2] - 3440.0).abs() < 0.001);
+        assert_eq!(sample, [1.0, 1.0]);
+        let [x, y] = camera_clip_scale(aspect, 0.85, false);
+        assert!(1.2 * x < 1.0);
+        assert_eq!(y, 0.85);
+        assert_eq!(camera_clip_scale(aspect, 0.85, true), camera_clip_scale(aspect, 1.0, true));
+        assert_eq!(camera_clip_scale(CONSOLE_ASPECT, 1.0, false), [1.0, 1.0]);
     }
 
     /// The GX shaders parse and validate (what wgpu does at pipeline creation).

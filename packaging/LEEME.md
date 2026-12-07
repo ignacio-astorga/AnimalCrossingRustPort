@@ -12,6 +12,6 @@ Guarda el paquete en una carpeta donde puedas escribir. Los lanzadores usan esa 
 
 Pulsa **Enter** para Start, **X** para A y **Z** para B. Las flechas mueven el stick. **F2** abre los controles y **P** abre ajustes.
 
-En **P**, ajusta el tamaño de ventana y la escala interna por separado. **Fit 4:3** enseña toda la imagen con bandas si hacen falta. **Fill** llena la pantalla con recorte centrado. La pantalla completa usa el modo del monitor. El directorio `textures/packs/4k/` está reservado para packs futuros.
+En **P**, elige **Window size → 3440 × 1440** y **Framing → Wide FOV (experimental)** para ampliar la proyección horizontal. **Camera zoom** al 85 % o 75 % abre también la perspectiva vertical. Se muestra la geometría que ya envía el juego, con posibles bordes vacíos. **Fit 4:3** recupera el encuadre original con el zoom al 100 %. **Fill** usa recorte centrado. La pantalla completa usa el modo del monitor. El directorio `textures/packs/4k/` está reservado para packs futuros.
 
 El build Linux se compiló para Fedora 45 x86-64 con glibc 2.44 y requiere un controlador gráfico compatible, sesión gráfica y las bibliotecas del sistema para ALSA, Wayland y udev. La portabilidad a distribuciones con glibc más antigua requiere reconstrucción en esa distribución. Para Windows usa un controlador gráfico actualizado compatible con Direct3D 12 o Vulkan.

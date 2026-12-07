@@ -30,7 +30,16 @@ Los lanzadores abren el juego desde el directorio del paquete. Allí se crea `me
 
 ### Pantalla y gráficos
 
-Abre **P** y usa las flechas. **Window size** cambia el tamaño de ventana, con opciones 1:1, 4:3, 16:9 y ultrawide. En pantalla completa se usa el modo actual del monitor. **Internal resolution** cambia la escala de renderizado de 1× a 6×. **Fit 4:3** conserva la imagen completa y sus proporciones. **Fill** llena la pantalla mediante un recorte centrado del encuadre original. Los presets de ventana no amplían el campo de visión.
+Abre **P** y usa las flechas. **Window size** cambia el tamaño de ventana, con opciones 1:1, 4:3, 16:9 y 3440×1440. En pantalla completa se usa el modo actual del monitor. **Internal resolution** cambia la escala de renderizado de 1× a 6×.
+
+| Opción | Efecto |
+|---|---|
+| **Fit 4:3** | Encuadre original con bandas si hacen falta. |
+| **Fill** | Llenado por recorte centrado. |
+| **Wide FOV (experimental)** | Abre la proyección horizontal hasta 2,5:1 y centra los elementos ortográficos. Solo muestra geometría que el juego ha enviado a GX. |
+| **Camera zoom** | Reduce el aumento de la perspectiva a 85 % o 75 %. Puede combinarse con Wide FOV. El 100 % usa el aumento original. |
+
+Las dos opciones de cámara actúan en la presentación. Las celdas y los actores dependen del planificador original. Pueden aparecer bordes vacíos, transiciones visibles o efectos fuera de encuadre en escenas diseñadas para 4:3.
 
 El [directorio de texturas 4K](textures/packs/4k/README.md) reserva la estructura de trabajo para el futuro cargador. El [diseño de multijugador](docs/multijugador.md) describe el cooperativo local, la pantalla dividida y las visitas P2P.
 
