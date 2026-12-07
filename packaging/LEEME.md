@@ -10,4 +10,4 @@ Guarda el paquete en una carpeta donde puedas escribir. Los lanzadores usan esa 
 
 Pulsa **Enter** para Start, **X** para A y **Z** para B. Las flechas mueven el stick. **F2** abre los controles y **P** abre ajustes.
 
-El build Linux se compiló para Fedora 45 x86-64 y requiere un controlador gráfico compatible, sesión gráfica y las bibliotecas del sistema para ALSA, Wayland y udev. La portabilidad a distribuciones con glibc más antigua requiere reconstrucción en esa distribución. Para Windows usa un controlador gráfico actualizado compatible con Direct3D 12 o Vulkan.
+El build Linux se compiló para Fedora 45 x86-64 con glibc 2.44 y requiere un controlador gráfico compatible, sesión gráfica y las bibliotecas del sistema para ALSA, Wayland y udev. La portabilidad a distribuciones con glibc más antigua requiere reconstrucción en esa distribución. Para Windows usa un controlador gráfico actualizado compatible con Direct3D 12 o Vulkan.
