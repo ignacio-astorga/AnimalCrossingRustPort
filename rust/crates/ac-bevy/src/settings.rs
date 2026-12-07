@@ -54,6 +54,8 @@ pub struct Settings {
     pub framing: Framing,
     /// Percentage of normal perspective magnification. Orthographic UI is unaffected.
     pub camera_zoom: u32,
+    /// Use earlier outdoor streaming and reduce the acre camera offset in expanded views.
+    pub smooth_acres: bool,
     /// Display gamma applied to the final image (1.0 = as the console outputs it).
     pub gamma: f32,
     pub vsync: bool,
@@ -66,7 +68,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { version: 3, volume: 1.0, window: WindowKind::Windowed, window_size: (1280, 960), framing: Framing::Fit, camera_zoom: 100, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true }
+        Settings { version: 4, volume: 1.0, window: WindowKind::Windowed, window_size: (1280, 960), framing: Framing::Fit, camera_zoom: 100, smooth_acres: true, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true }
     }
 }
 
@@ -86,7 +88,7 @@ impl Settings {
         s.sanitized()
     }
     fn sanitized(mut self) -> Settings {
-        self.version = 3;
+        self.version = 4;
         if !WINDOW_SIZES.contains(&self.window_size) {
             self.window_size = Settings::default().window_size;
         }
@@ -128,7 +130,7 @@ pub struct MenuState {
     selected: usize,
 }
 
-const ITEMS: usize = 10;
+const ITEMS: usize = 11;
 
 pub fn setup(mut commands: Commands, settings: Res<Settings>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
     commands.spawn((
@@ -209,7 +211,8 @@ pub fn menu(
                         let i = CAMERA_ZOOM.iter().position(|zoom| *zoom == s.camera_zoom).unwrap_or(2) as i32;
                         s.camera_zoom = CAMERA_ZOOM[(i + dir).clamp(0, CAMERA_ZOOM.len() as i32 - 1) as usize];
                     }
-                    8 => s.show_fps = !s.show_fps,
+                    8 => s.smooth_acres = !s.smooth_acres,
+                    9 => s.show_fps = !s.show_fps,
                     _ => *s = Settings::default(),
                 }
                 *s = s.clone().sanitized();
@@ -231,6 +234,7 @@ pub fn menu(
                     Framing::Wide => "Wide FOV (experimental)",
                 }),
                 format!("Camera zoom   < {}% >", settings.camera_zoom),
+                format!("Smooth acres  < {} >", if settings.smooth_acres { "On" } else { "Off" }),
                 format!("FPS counter   < {} >", if settings.show_fps { "On" } else { "Off" }),
                 "Reset to defaults  [Enter]".to_string(),
             ];

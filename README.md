@@ -38,8 +38,9 @@ Abre **P** y usa las flechas. **Window size** cambia el tamaño de ventana, con 
 | **Fill** | Llenado por recorte centrado. |
 | **Wide FOV (experimental)** | Abre la proyección horizontal hasta 2,5:1 y centra los elementos ortográficos. Solo muestra geometría que el juego ha enviado a GX. |
 | **Camera zoom** | Reduce el aumento de la perspectiva a 85 % o 75 %. Puede combinarse con Wide FOV. El 100 % usa el aumento original. |
+| **Smooth acres** | Con campo visual ampliado o zoom alejado, adelanta la solicitud de celdas vecinas dentro de las cuatro ranuras disponibles y reduce el desplazamiento forzado del objetivo de cámara al cruzar. |
 
-Las dos opciones de cámara actúan en la presentación. Las celdas y los actores dependen del planificador original. Pueden aparecer bordes vacíos, transiciones visibles o efectos fuera de encuadre en escenas diseñadas para 4:3.
+El descarte de actores usa el campo visual ampliado. Los fundidos y fondos ortográficos que cubren toda la pantalla usan el ancho completo, y el HUD permanece centrado. **Smooth acres** conserva la carga DMA, las animaciones y los eventos del cruce original. El mapa sigue dividido en celdas, de modo que un zoom fuerte todavía puede revelar huecos fuera de las ranuras disponibles.
 
 El [directorio de texturas 4K](textures/packs/4k/README.md) reserva la estructura de trabajo para el futuro cargador. El [diseño de multijugador](docs/multijugador.md) describe el cooperativo local, la pantalla dividida y las visitas P2P.
 

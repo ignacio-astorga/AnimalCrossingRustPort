@@ -806,7 +806,12 @@ impl Gpu {
             ranges.push((start..indices.len() as u32, base));
             let (aspect, zoom) = camera;
             let orthographic = b.is_orthographic();
-            tev.extend_from_slice(&tev_bytes(&b.tev, camera_clip_scale(aspect, zoom, orthographic)));
+            let clip_scale = if b.fullscreen_overlay {
+                [1.0, 1.0]
+            } else {
+                camera_clip_scale(aspect, zoom, orthographic)
+            };
+            tev.extend_from_slice(&tev_bytes(&b.tev, clip_scale));
         }
         let vbytes = verts.len() * VERTEX_FLOATS * 4;
         Self::ensure_buffer(device, &mut self.vertex_buf, vbytes as u64, BufferUsages::VERTEX, "gx_vertices");
@@ -920,7 +925,7 @@ impl Gpu {
                 let b = &f.batches[i];
                 let (r, base) = &ranges[i];
                 let [mut x0, y0, mut x1, y1] = b.rect.map(|v| v * scale);
-                if b.is_orthographic() && camera.0 > CONSOLE_ASPECT {
+                if b.is_orthographic() && !b.fullscreen_overlay && camera.0 > CONSOLE_ASPECT {
                     let center = efb_size.0 as f32 / 2.0;
                     let horizontal = CONSOLE_ASPECT / camera.0;
                     x0 = (center + (x0 as f32 - center) * horizontal).floor() as u32;
@@ -1055,6 +1060,9 @@ fn gx_pass(
     });
     let size = target.main_texture().size();
     let aspect = presentation_aspect(size.width as f32, size.height as f32, framing);
+    let clip_scale = camera_clip_scale(aspect, zoom, false);
+    let smooth_acres = settings.as_ref().is_some_and(|s| s.smooth_acres) && clip_scale != [1.0, 1.0];
+    gc_runtime::view_options::set_projection(clip_scale, smooth_acres);
     let n = link.0.count();
     if n != *shown {
         *shown = n;

@@ -126,6 +126,8 @@ pub struct Batch {
     pub tev: Arc<TevState>,
     /// Raw BP GEN_MODE cull bits. Lines and points always use zero.
     pub cull: u32,
+    /// A screen-space rectangle covering the guest screen, such as a fade or menu backdrop.
+    pub fullscreen_overlay: bool,
     /// Each vertex of the batch's draws once; `indices` (into `verts`) lists the triangles in
     /// submission order (strips and fans share their vertices instead of repeating them).
     pub verts: Vec<GpuVertex>,
@@ -1100,6 +1102,7 @@ impl Gx {
         // Lines and points become screen-space quads of the line width / point size (BP 0x22, in
         // 1/6 pixel), as Dolphin's geometry shader draws them: a line widens along its minor axis
         // (a mostly horizontal line gets taller). The NES emulator draws every scanline this way.
+        let fullscreen_overlay = ortho && matches!(prim, 0x80 | 0x88 | 0x98 | 0xA0) && covers_screen(&out);
         let (prim, n) = if matches!(prim, 0xA8 | 0xB0 | 0xB8) {
             let lp = self.bp[0x22];
             let mut q = Vec::with_capacity(tris * 2);
@@ -1144,7 +1147,7 @@ impl Gx {
             (raw, mtx, view, m12, vtx)
         });
         let rect = self.pixel_rect(xoff, yoff);
-        if let Some(b) = self.batch_for(key, tev, rect, cull) {
+        if let Some(b) = self.batch_for(key, tev, rect, cull, fullscreen_overlay) {
             if b.verts.is_empty() {
                 if let Some((raw, mtx, view, m12, vtx)) = dbg {
                     b.dbg_raw = raw;
@@ -1220,7 +1223,7 @@ impl Gx {
         [x0, y0, x1.max(x0), y1.max(y0)]
     }
 
-    fn batch_for(&mut self, key: u64, tev: Arc<TevState>, rect: [u32; 4], cull: u32) -> Option<&mut Batch> {
+    fn batch_for(&mut self, key: u64, tev: Arc<TevState>, rect: [u32; 4], cull: u32, fullscreen_overlay: bool) -> Option<&mut Batch> {
         if self.frame.verts >= MAX_FRAME_VERTS {
             return None;
         }
@@ -1229,12 +1232,13 @@ impl Gx {
         let ortho = self.xf_reg[0x26] != 0;
         let reuse = !after_copy && self.frame.batches.last().is_some_and(|b| {
             b.key == key && b.rect == rect && b.cull == cull && b.is_orthographic() == ortho
+                && b.fullscreen_overlay == fullscreen_overlay
         });
         if !reuse {
             if self.frame.batches.len() >= MAX_BATCHES {
                 return None;
             }
-            let mut b = Batch { key, tev, rect, cull, ..Default::default() };
+            let mut b = Batch { key, tev, rect, cull, fullscreen_overlay, ..Default::default() };
             for i in 0..7 {
                 b.proj[i] = f32::from_bits(self.xf_reg[0x20 + i]);
             }
@@ -1491,6 +1495,27 @@ impl Gx {
     }
 }
 
+// The 480-line display area may be inset in a 528-line EFB. Check all four
+// corners so rotated wipes, individual glyphs, and letterboxed menus stay distinct.
+fn covers_screen(vertices: &[GpuVertex]) -> bool {
+    if vertices.len() != 4 {
+        return false;
+    }
+    let mut corners = 0;
+    for v in vertices {
+        let [x, y, _, w] = v.pos;
+        if !w.is_finite() || w <= 0.0 {
+            return false;
+        }
+        let (x, y) = (x / w, y / w);
+        if !x.is_finite() || !y.is_finite() || x.abs() < 0.90 || y.abs() < 0.78 {
+            return false;
+        }
+        corners |= 1 << (u8::from(x > 0.0) + 2 * u8::from(y > 0.0));
+    }
+    corners == 0b1111
+}
+
 fn primitive_cull(prim: u32, gen_mode: u32) -> u32 {
     if matches!(prim, 0xA8 | 0xB0 | 0xB8) {
         0
@@ -1520,13 +1545,22 @@ mod draw_tests {
     }
 
     #[test]
+    fn wide_overlay_distinguishes_fullscreen_rectangles_from_ui() {
+        let mut quad = [[-1.0, -0.9], [1.0, -0.9], [1.0, 0.9], [-1.0, 0.9]]
+            .map(|[x, y]| GpuVertex { pos: [x, y, 0.0, 1.0], ..GpuVertex::default() });
+        assert!(covers_screen(&quad));
+        quad[0].pos[0] = -0.5;
+        assert!(!covers_screen(&quad));
+    }
+
+    #[test]
     fn different_projection_kinds_keep_separate_batches() {
         let mut gx = Gx::default();
         let tev = Arc::new(TevState::default());
-        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0).unwrap();
+        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, false).unwrap();
         gx.xf_reg[0x26] = 1;
-        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0).unwrap();
-        gx.batch_for(1, tev, [0, 0, 10, 10], 0).unwrap();
+        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, false).unwrap();
+        gx.batch_for(1, tev, [0, 0, 10, 10], 0, false).unwrap();
         assert_eq!(gx.frame.batches.len(), 2);
         assert!(!gx.frame.batches[0].is_orthographic());
         assert!(gx.frame.batches[1].is_orthographic());

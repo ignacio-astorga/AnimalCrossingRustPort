@@ -25,6 +25,7 @@ pub mod probe;
 pub mod psmtx;
 pub mod sched;
 pub mod thp;
+pub mod view_options;
 
 pub use gc_core::{
     get_be, ops, put_be, Ctx, CALLS, FN_ENTRIES, LAST_FN, MEM1_SIZE, MSR_EE, RAM_SIZE, REL_BASE, REG_GQR0, REG_MSR,

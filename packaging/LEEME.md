@@ -14,4 +14,6 @@ Pulsa **Enter** para Start, **X** para A y **Z** para B. Las flechas mueven el s
 
 En **P**, elige **Window size → 3440 × 1440** y **Framing → Wide FOV (experimental)** para ampliar la proyección horizontal. **Camera zoom** al 85 % o 75 % abre también la perspectiva vertical. Se muestra la geometría que ya envía el juego, con posibles bordes vacíos. **Fit 4:3** recupera el encuadre original con el zoom al 100 %. **Fill** usa recorte centrado. La pantalla completa usa el modo del monitor. El directorio `textures/packs/4k/` está reservado para packs futuros.
 
+**Smooth acres** adelanta la carga de vecinas y reduce el desplazamiento de cámara al cruzar. Actúa cuando el campo visual está ampliado o el zoom está alejado. Puedes desactivarlo desde el mismo menú. Los cruces de escena y sus eventos siguen el flujo del juego.
+
 El build Linux se compiló para Fedora 45 x86-64 con glibc 2.44 y requiere un controlador gráfico compatible, sesión gráfica y las bibliotecas del sistema para ALSA, Wayland y udev. La portabilidad a distribuciones con glibc más antigua requiere reconstrucción en esa distribución. Para Windows usa un controlador gráfico actualizado compatible con Direct3D 12 o Vulkan.

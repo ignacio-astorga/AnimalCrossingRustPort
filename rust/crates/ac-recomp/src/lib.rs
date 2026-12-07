@@ -170,7 +170,10 @@ fn boot_console(disc: Option<Disc>) -> Ctx {
         m.write_be(addr, 4, v);
     }
 
-    let hle: Vec<u32> = table::HLE.iter().map(|e| e.0).collect();
+    let mut hle: Vec<u32> = table::HLE.iter().map(|e| e.0).collect();
+    hle.extend(gc_runtime::view_options::HOOKS.iter().filter_map(|&(addr, name)| {
+        (function_name(addr) == Some(name)).then_some(addr)
+    }));
     install_hooks(&hle);
     gc_runtime::gx::start_gpu(m);
     gc_runtime::sched::start_idle(m);
