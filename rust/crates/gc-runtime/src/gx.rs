@@ -21,7 +21,7 @@
 
 use crate::Machine;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// Device events the decoder produces for `hw.rs` (PE interrupts).
@@ -194,9 +194,55 @@ impl Batch {
     }
 }
 
+/// Identity used in Dolphin's tex1 DDS names. Dimensions describe the native mip 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DolphinTextureKey {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub mipmapped: bool,
+    pub texture_hash: u64,
+    pub palette_hash: Option<u64>,
+}
+
+impl DolphinTextureKey {
+    /// Derive the replacement identity from the block-padded mip 0 and native palette.
+    /// Format reference: Dolphin VideoCommon/TextureInfo.cpp, CalculateTextureName.
+    pub fn from_native(width: u32, height: u32, format: u32, mipmapped: bool, raw: &[u8], palette: &[u8]) -> Option<Self> {
+        if !(1..=1024).contains(&width) || !(1..=1024).contains(&height) {
+            return None;
+        }
+        let size = tex_size(format, width, height);
+        if size == 0 {
+            return None;
+        }
+        let raw = raw.get(..size)?;
+        let palette_hash = match format {
+            8 => Some(hash_palette(raw.iter().flat_map(|byte| [byte >> 4, byte & 15]).map(usize::from), palette)?),
+            9 => Some(hash_palette(raw.iter().copied().map(usize::from), palette)?),
+            10 => Some(hash_palette(
+                raw.chunks_exact(2).map(|entry| usize::from(u16::from_be_bytes([entry[0], entry[1]]) & 0x3fff)),
+                palette,
+            )?),
+            _ => None,
+        };
+        Some(Self {
+            width, height, format, mipmapped, palette_hash,
+            texture_hash: xxhash_rust::xxh64::xxh64(raw, 0),
+        })
+    }
+}
+
+fn hash_palette(mut indexes: impl Iterator<Item = usize>, palette: &[u8]) -> Option<u64> {
+    let first = indexes.next()?;
+    let (min, max) = indexes.fold((first, first), |(min, max), index| (min.min(index), max.max(index)));
+    Some(xxhash_rust::xxh64::xxh64(palette.get(2 * min..2 * (max + 1))?, 0))
+}
+
 pub struct Texture {
     pub width: u32,
     pub height: u32,
+    pub replacement_key: Option<DolphinTextureKey>,
     /// Raw GX texture bytes + palette; decoded to RGBA lazily by the consumer (the render
     /// thread), so big uploads don't stall the game thread.
     fmt: u32,
@@ -248,10 +294,21 @@ pub struct FrameShared {
     /// Last copied XFB frame, waiting for the next VI retrace to be "scanned out".
     pending: Mutex<Option<Frame>>,
     count: AtomicU64,
+    texture_replacements: AtomicBool,
+    preserve_camera_scale: AtomicBool,
     textures: Mutex<HashMap<u64, Arc<Texture>>>,
 }
 
 impl FrameShared {
+    /// Enable exact texture identities before starting the guest CPU.
+    pub fn enable_texture_replacements(&self) {
+        self.texture_replacements.store(true, Relaxed);
+    }
+
+    pub fn set_split_screen(&self, enabled: bool) {
+        self.preserve_camera_scale.store(enabled, Relaxed);
+    }
+
     pub fn count(&self) -> u64 {
         self.count.load(Relaxed)
     }
@@ -449,6 +506,7 @@ const MAX_BATCHES: usize = 8192;
 const TMEM_SIZE: usize = 0x10_0000;
 
 pub struct Gx {
+    preserve_camera_scale: bool,
     /// Feed bytes to the decoder (false while the CPU FIFO is redirected to a display list).
     pub link: bool,
     buf: Vec<u8>,
@@ -463,11 +521,11 @@ pub struct Gx {
     tev_reg: [[f32; 4]; 4],
     konst: [[f32; 4]; 4],
     tmem: Vec<u8>,
-    /// Texture cache: (addr, fmt, w, h, tlut addr, tlut fmt) -> (content hash, key).
-    tex_cache: HashMap<(u32, u32, u32, u32, u32, u32), (u64, u64)>,
+    /// Texture cache: native address, format, dimensions and TLUT, plus GX mode for replacements.
+    tex_cache: HashMap<(u32, u32, u32, u32, u32, u32, u32), (u64, u64)>,
     /// Per-frame memo of texture lookups (image regs + mode + palette regs -> key): a texture
     /// bound for many draws is hashed once per frame, not once per draw. Cleared at frame end.
-    tex_memo: HashMap<[u32; 4], Option<u64>>,
+    tex_memo: HashMap<[u32; 5], Option<u64>>,
     /// Bumped on every BP write / texture-memo reset: draws with an unchanged generation reuse
     /// the previous draw's material, UV routing and batch key (J3D issues long runs of draws
     /// with identical state).
@@ -498,6 +556,7 @@ pub struct Gx {
 impl Default for Gx {
     fn default() -> Self {
         Gx {
+            preserve_camera_scale: false,
             link: true,
             buf: Vec::new(),
             pos: 0,
@@ -1273,8 +1332,14 @@ impl Gx {
         let after_copy = self.frame.copies.last().is_some_and(|c| c.0 == self.frame.batches.len());
         let ortho = self.xf_reg[0x26] != 0;
         let reuse = !after_copy && self.frame.batches.last().is_some_and(|b| {
+            // The observer's lateral translation uses one projection and viewport X scale
+            // per perspective batch. Other viewport modes keep the original screen position.
+            let same_camera_scale = !self.preserve_camera_scale
+                || viewport_mode != ViewportMode::Widescreen
+                || (b.proj[0].to_bits() == self.xf_reg[0x20]
+                    && b.viewport[0].to_bits() == self.xf_reg[0x1A]);
             b.key == key && b.rect == rect && b.cull == cull && b.is_orthographic() == ortho
-                && b.viewport_mode == viewport_mode
+                && b.viewport_mode == viewport_mode && same_camera_scale
         });
         if !reuse {
             if self.frame.batches.len() >= MAX_BATCHES {
@@ -1443,7 +1508,10 @@ impl Gx {
         } else {
             (0xA0 + map - 4, 0xA8 + map - 4, 0xB4 + map - 4, 0xB8 + map - 4)
         };
-        let memo = [self.bp[mode_r as usize], self.bp[img0_r as usize], self.bp[img3_r as usize], self.bp[tlut_r as usize]];
+        let memo = [
+            self.bp[mode_r as usize], self.bp[img0_r as usize], self.bp[img3_r as usize],
+            self.bp[tlut_r as usize], self.bp[img0_r as usize + 4],
+        ];
         if let Some(k) = self.tex_memo.get(&memo) {
             return *k;
         }
@@ -1487,20 +1555,43 @@ impl Gx {
         let tlut = self.bp[tlut_r as usize];
         let (tlut_addr, tlut_fmt) = (((tlut & 0x3FF) << 9), bits(tlut, 10, 2));
         let data = &m.ram()[addr as usize..addr as usize + size];
+        let paletted = matches!(fmt, 8..=10);
+        let mode = self.bp[mode_r as usize];
+        let hd_enabled = m.frames.texture_replacements.load(Relaxed);
+        let manual_tmem = bits(self.bp[img0_r as usize + 4], 21, 1) != 0;
+        let t0 = tlut_addr as usize;
+        let palette_size = match fmt {
+            8 => 32,
+            9 => 512,
+            10 if hd_enabled && !manual_tmem => 32_768,
+            10 => 512,
+            _ => 0,
+        };
+        let palette = &self.tmem[t0..t0 + palette_size];
+        let replacement_key = if hd_enabled && !manual_tmem {
+            DolphinTextureKey::from_native(w, h, fmt, bits(mode, 5, 2) != 0, data, palette)
+        } else {
+            None
+        };
         let mut h64 = fnv(&[addr.to_be_bytes(), fmt.to_be_bytes(), w.to_be_bytes(), h.to_be_bytes()].concat());
-        let step = (size / 512).max(1);
-        for i in (0..size).step_by(step) {
-            h64 = (h64 ^ data[i] as u64).wrapping_mul(0x100_0000_01B3);
-        }
-        let paletted = matches!(fmt, 8 | 9 | 10);
-        if paletted {
-            let n = if fmt == 8 { 32 } else { 512 };
-            let t = tlut_addr as usize;
-            if t + n <= TMEM_SIZE {
-                h64 = h64 ^ fnv(&self.tmem[t..t + n]);
+        if let Some(source) = replacement_key {
+            // The GPU cache must not reuse an HD hit after a change in an unsampled byte.
+            let mut identity = [0; 20];
+            identity[..8].copy_from_slice(&source.texture_hash.to_le_bytes());
+            identity[8..16].copy_from_slice(&source.palette_hash.unwrap_or_default().to_le_bytes());
+            identity[16..].copy_from_slice(&tlut_fmt.to_le_bytes());
+            h64 ^= xxhash_rust::xxh64::xxh64(&identity, 0);
+        } else {
+            let step = (size / 512).max(1);
+            for i in (0..size).step_by(step) {
+                h64 = (h64 ^ data[i] as u64).wrapping_mul(0x100_0000_01B3);
+            }
+            if paletted {
+                h64 ^= fnv(palette);
             }
         }
-        let ck = (addr, fmt, w, h, if paletted { tlut_addr } else { 0 }, tlut_fmt);
+        let replacement_mode = if hd_enabled { mode | (u32::from(manual_tmem) << 24) } else { 0 };
+        let ck = (addr, fmt, w, h, if paletted { tlut_addr } else { 0 }, tlut_fmt, replacement_mode);
         if let Some((hash, key)) = self.tex_cache.get(&ck) {
             // The shared store evicts oldest-first under its memory budget, so a key this cache
             // still knows may be gone there. If the renderer has also dropped its GPU copy, it
@@ -1509,21 +1600,27 @@ impl Gx {
                 return Some(*key);
             }
         }
-        let mode = self.bp[mode_r as usize];
-        let t0 = (tlut_addr as usize).min(TMEM_SIZE - 512);
         let tex = Texture {
             width: w,
             height: h,
             fmt,
+            replacement_key,
             raw: data.to_vec(),
-            tlut: if paletted { self.tmem[t0..(t0 + 512).min(TMEM_SIZE)].to_vec() } else { Vec::new() },
+            tlut: if fmt == 8 { self.tmem[t0..t0 + 512].to_vec() } else { palette.to_vec() },
             tlut_fmt,
             rgba: std::sync::OnceLock::new(),
             wrap_s: bits(mode, 0, 2) as u8,
             wrap_t: bits(mode, 2, 2) as u8,
             linear: bits(mode, 4, 1) != 0,
         };
-        let key = h64 ^ ((mode as u64) << 40);
+        if hd_enabled && manual_tmem {
+            h64 ^= 1 << 39;
+        }
+        let mut key = h64 ^ ((mode as u64) << 40);
+        if key & 0xffff_0000_0000_0000 == RT_TAG {
+            // Keep native texture keys out of the EFB-copy namespace.
+            key ^= 1 << 63;
+        }
         let evicted = m.frames.add_texture(key, tex);
         if !evicted.is_empty() {
             // The shared store evicts oldest-first under its memory budget: forget those keys
@@ -1622,6 +1719,28 @@ mod draw_tests {
         assert_eq!(gx.frame.batches.len(), 2);
         assert!(!gx.frame.batches[0].is_orthographic());
         assert!(gx.frame.batches[1].is_orthographic());
+    }
+
+    #[test]
+    fn perspective_batches_preserve_each_draws_horizontal_camera_scale() {
+        let mut gx = Gx { preserve_camera_scale: true, ..Gx::default() };
+        let tev = Arc::new(TevState::default());
+        let mut draw = |projection: f32, viewport: f32, mode| {
+            gx.xf_reg[0x20] = projection.to_bits();
+            gx.xf_reg[0x1A] = viewport.to_bits();
+            gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, mode).unwrap();
+        };
+        draw(1.0, 320.0, ViewportMode::Widescreen);
+        draw(2.0, 320.0, ViewportMode::Widescreen);
+        draw(2.0, 160.0, ViewportMode::Widescreen);
+        draw(2.0, 160.0, ViewportMode::Widescreen);
+        draw(1.0, 320.0, ViewportMode::Stretch);
+        draw(2.0, 160.0, ViewportMode::Stretch);
+
+        let scales: Vec<_> = gx.frame.batches.iter()
+            .map(|b| (b.proj[0], b.viewport[0]))
+            .collect();
+        assert_eq!(scales, [(1.0, 320.0), (2.0, 320.0), (2.0, 160.0), (1.0, 320.0)]);
     }
 
     #[test]
@@ -2062,6 +2181,7 @@ pub fn start_gpu(m: &'static Machine) {
                 }
                 g.space.notify_all();
                 let t0 = std::time::Instant::now();
+                gx.preserve_camera_scale = m.frames.preserve_camera_scale.load(Relaxed);
                 let ev = gx.push(m, &data);
                 GPU_BUSY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 data.clear();

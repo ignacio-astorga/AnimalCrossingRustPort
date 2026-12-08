@@ -1,12 +1,34 @@
-# Carpeta de trabajo para texturas 4K
+# Packs de texturas HD
 
-Reserva para un pack local. Esta versión del port sigue usando sus texturas originales. La escala interna del menú gráfico mejora la resolución de rasterizado, mientras que un pack reemplazaría imágenes individuales.
+El cargador de la edición original **GAFE01, revisión 0** admite reemplazos DDS con nombres de Dolphin. ACHD V25 se instala desde tu copia local. La escala de resolución interna del menú sigue controlando la rasterización y se puede ajustar de forma independiente.
 
-## Propuesta para el futuro cargador
+## Instalar ACHD V25
 
-- `manifest.json` declara una versión de esquema, un identificador de pack y la edición `GAFE01` revisión `0`. Cada entrada identifica una textura original por hash de los píxeles decodificados, sus dimensiones y el rol de la paleta cuando corresponda. Las direcciones de RAM y las claves de caché del renderer pueden cambiar durante una partida.
-- `images/` contendrá PNG RGBA8 con rutas relativas al pack. El límite propuesto es 4096 píxeles por eje y un máximo inicial de 256 MiB de imágenes decodificadas residentes. Validar dimensiones, cálculo de bytes, hash del archivo de reemplazo y confinamiento al directorio antes de decodificar o subir a GPU.
-- Conservar la proporción, transparencia, orientación, muestreo y envoltura de la textura original. Un reemplazo puede ser de mayor resolución que la imagen original sin cambiar los UV del invitado. EFB, vídeo y copias del framebuffer quedan fuera del índice inicial.
-- Activar packs de forma explícita, con orden de prioridad visible. Si una entrada falta, resulta inválida o supera el presupuesto, el renderer conserva la imagen original. Una recarga válida se publica al cambiar de frame.
+1. Abre la carpeta de datos del port de tu sistema.
 
-La carpeta no distribuye imágenes del juego. Los archivos locales de trabajo se ignoran en Git.
+   | Sistema | Carpeta de datos |
+   | --- | --- |
+   | Linux | `$XDG_DATA_HOME/AnimalCrossingRustPort`, o `~/.local/share/AnimalCrossingRustPort` si la variable está sin definir |
+   | Windows | `%LOCALAPPDATA%\AnimalCrossingRustPort` |
+
+2. Crea `texture_pack/` y copia dentro la carpeta `GAF` de ACHD V25, incluidos sus subdirectorios. La ruta resultante empieza con `texture_pack/GAF/`.
+3. Abre el port con tu imagen GAFE01. Para volver a las texturas originales, cierra el port y retira la carpeta del pack.
+
+También puedes indicar la ubicación del pack al ejecutar el port. Así puedes probar el pack donde ya lo tienes, sin copiarlo.
+
+```bash
+AC_TEXTURE_PACK="/ruta/a/ACHD V25" ./ac-bevy "/ruta/a/Animal Crossing (USA).nkit.iso"
+```
+
+```powershell
+$env:AC_TEXTURE_PACK = 'C:\Packs\ACHD V25'
+.\AnimalCrossing.exe 'C:\Discos\Animal Crossing (USA).nkit.iso'
+```
+
+## Formato
+
+El índice utiliza el ancho, el alto y el formato GX originales, además del XXHash64 de los bytes del nivel base. Dolphin incluye un segundo hash para la porción de paleta utilizada por las texturas indexadas. Los nombres del estilo `tex1_<ancho>x<alto>_<hash>_<formato>.dds` permiten encontrar reemplazos sin depender de las direcciones que ocupan en memoria. [Código de nombres de Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/TextureInfo.cpp)
+
+Se admiten BC1 (DXT1), BC3 (DXT5) y BC7. Cada DDS debe contener una imagen 2D que conserve la proporción original con un factor de escala entero. El archivo puede ocupar hasta 64 MiB y la imagen hasta 8192 píxeles por eje, dentro de los límites de la GPU y del presupuesto de memoria. El renderer usa el nivel base. Cuando falta un reemplazo válido o se alcanza el presupuesto, usa la textura original. Las copias internas del framebuffer siguen su ruta normal.
+
+La carpeta `textures/packs/4k/` contiene esta guía. Los archivos DDS y la imagen del disco se mantienen en tu equipo.

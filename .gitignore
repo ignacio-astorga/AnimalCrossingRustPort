@@ -23,6 +23,7 @@
 /rust/crates/ac-recomp/Cargo.toml
 /rust/Cargo.toml
 /rust/Cargo.lock
+!/rust/Cargo.lock
 
 # Build output and runtime files
 /rust/target/
@@ -51,8 +52,10 @@ pipelines.json
 *.log
 *.txt
 !/rust/crates/**/*.txt
+!/rust/crates/ac-bevy/src/ui/fonts/OFL.txt
 *.png
 __pycache__/
 .game-*.part
 /textures/packs/4k/*
 !/textures/packs/4k/README.md
+texture_pack/

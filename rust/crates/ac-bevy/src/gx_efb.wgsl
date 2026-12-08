@@ -27,7 +27,7 @@ struct Tev {
     ind_cmd: array<vec4<u32>, 4>,
     // Indirect matrices 0..2 as their three BP registers each (0x06..0x0E).
     ind_mtx: array<vec4<u32>, 3>,
-    // xy = render-only projection adjustments in host clip space.
+    // xy = projection scale, z = horizontal eye translation in host clip space.
     raster: vec4<f32>,
 };
 
@@ -73,7 +73,7 @@ struct VOut {
 @vertex
 fn vs_tev(v: Vertex) -> VOut {
     var o: VOut;
-    o.clip = vec4<f32>(v.position.xy * tev.raster.xy, v.position.zw);
+    o.clip = vec4<f32>(v.position.xy * tev.raster.xy + vec2<f32>(tev.raster.z, 0.0), v.position.zw);
     o.color0 = v.color0;
     o.color1 = v.color1;
     o.uv01 = v.uv01;

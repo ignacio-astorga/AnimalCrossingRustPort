@@ -90,6 +90,9 @@ fn hot(addr: u32) -> Option<Hot> {
 }
 
 pub fn call(c: &mut Ctx, addr: u32) -> bool {
+    if let Some(handled) = crate::fast_text::call(c, addr) {
+        return handled;
+    }
     if let Some(handled) = crate::view_options::call(c, addr) {
         return handled;
     }

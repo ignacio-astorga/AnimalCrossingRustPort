@@ -6,7 +6,7 @@
 |---|---|---|
 | Cooperativo en el mismo PC | Desde el pueblo, el anfitrión selecciona **Añadir jugador local**. El invitado pulsa Start en un segundo mando, elige nombre y aparece junto al anfitrión. Al inicio comparten cámara y pueden caminar en el mismo mapa. | Dos personas, una economía y un reloj. Bloquear los cambios de mapa hasta acordar una transición común. |
 | Pantalla dividida | El mismo segundo jugador puede usar una cámara y un HUD propios. Usar paneles verticales en monitores anchos y horizontales cuando cada panel gane superficie útil. Cada cámara sigue a su jugador. | Primero dos cámaras en el mismo mapa. Viajes simultáneos a escenas diferentes requieren desacoplar los recursos de escena y la carga de mapas. |
-| Cooperativo P2P | **Abrir mi pueblo** inicia una sala privada. El invitado selecciona **Unirme**, usa una invitación de corta duración y espera la aceptación. Cada PC muestra una vista propia. Tras una desconexión corta, el huésped puede reconectar al mismo jugador. | Anfitrión autoritativo, dos jugadores en el primer hito y hasta cuatro solo tras medir. Las visitas terminan si el anfitrión cierra la sala. |
+| Cooperativo P2P | **Abrir mi pueblo** inicia una sala privada. El invitado selecciona **Unirme**, usa una invitación de corta duración y espera la aceptación. Cada PC muestra una vista propia. Tras una desconexión corta, el huésped puede reconectar al mismo jugador. | Anfitrión autoritativo y hasta dos invitados en el MVP. Las visitas terminan si el anfitrión cierra la sala. |
 | Plaza o pueblos persistentes | Un directorio cuenta con salas y perfiles para reencontrar a otros jugadores. Para una plaza compartida con progreso persistente, conectar a un servicio autoritativo. | Proyecto posterior. Directorio y persistencia requieren disponibilidad, moderación, cuentas y reglas de privacidad. |
 
 En una visita, recoger, plantar, intercambiar y abrir puertas son acciones confirmadas por el anfitrión. Los invitados tienen inventario y transacciones de la sesión. Exportar objetos a su partida local se habilita cuando exista un protocolo de commits durables y deduplicación. El modo individual sigue siendo la entrada por defecto.
@@ -40,6 +40,58 @@ Usar una sola simulación autoritativa por pueblo. Un invitado transmite intenci
 Primera prueba en LAN o conexión directa por invitación. Para Internet, evaluar un transporte con canales autenticados y señalización separada, por ejemplo WebRTC DataChannel. ICE negocia rutas directas mediante STUN y puede recurrir a TURN cuando falla la conexión directa. El servicio de señalización intercambia candidatos y tokens, y el relay transporta tráfico cifrado cuando se usa. Las conexiones directas revelan direcciones IP al par. Ofrecer relay obligatorio para salas públicas. [ICE](https://www.rfc-editor.org/rfc/rfc8445.html) · [TURN](https://www.rfc-editor.org/rfc/rfc8656.html) · [Transportes WebRTC](https://www.rfc-editor.org/rfc/rfc8835.html)
 
 Definir tamaños máximos por mensaje y por snapshot, ventanas acotadas, presupuesto por sala y tiempo de espera de handshake. Validar secuencias, coordenadas, permisos e inventario antes de ejecutar las acciones. El protocolo intercambia estados tipados y eventos. La imagen del disco, archivos de guardado completos, claves de sesión y memoria cruda quedan fuera del protocolo. Desactivar conexiones y servicios en el modo individual.
+
+## MVP en Rust con host y dos clientes
+
+La rama `feature/multiplayer` contiene `net/`, un crate independiente que ejecuta un host autoritativo y dos clientes TCP en localhost sobre un pueblo sintético. Se puede probar con `cargo test --locked --manifest-path net/Cargo.toml` desde esa rama. El protocolo del prototipo usa instantáneas completas y mensajes de hasta 4 KiB. La integración con el pueblo real sigue condicionada a validar las texturas HD y requiere implementar los adaptadores de la tabla siguiente. El MVP del juego cubre movimiento de jugadores, hora, clima, stock de tienda y recoger o dejar objetos en un mismo pueblo. Pantalla dividida, rutinas completas de aldeanos, correo, comercio en Able Sisters, PvP y mejoras de casa quedan fuera del MVP de red.
+
+### Protocolo y transporte propuestos
+
+```rust
+enum NetMessage {
+    PlayerJoin { protocol: u16, game_revision: GameRevision, invite: Invite },
+    PlayerAccepted { player: PlayerId, session: SessionId },
+    PlayerMove { sequence: u64, axes: [i8; 2], buttons: u16 },
+    PlayerAction { action_id: u64, action: PlayerAction },
+    ActionResult { action_id: u64, result: ActionOutcome },
+    WorldSnapshot(SnapshotChunk),
+    WorldStateDelta { base_tick: u64, tick: u64, changes: WorldChanges },
+    PlayerLeft { player: PlayerId },
+}
+
+enum PlayerAction {
+    PickUp { tile: FieldTile },
+    Drop { inventory_slot: u8, tile: FieldTile },
+}
+
+trait Transport {
+    fn poll(&mut self) -> Result<Option<TransportEvent>, TransportError>;
+    fn try_send(&mut self, peer: PeerId, frame: &[u8]) -> Result<(), TransportError>;
+    fn disconnect(&mut self, peer: PeerId);
+}
+```
+
+`TransportEvent` distingue conexión, mensaje y desconexión. `TcpTransport` usa tareas de E/S con colas acotadas y un prefijo de longitud explícito. El decodificador propuesto usa `serde` y `postcard` con límites de colección durante la decodificación. Para la prueba inicial se propone un máximo de 64 KiB por mensaje y 1 MiB por instantánea reensamblada, dos invitados por sala y 5 s para completar el saludo. Rechaza tamaños superiores antes de reservar memoria. Las colas llenas aplican control de flujo o desconectan al cliente lento. El hilo de red entrega mensajes tipados y el hilo invitado aplica los cambios en su propio tick.
+
+La conexión determina la identidad del jugador. `PlayerMove` envía ejes y botones. El host calcula posición y colisiones, valida fase de escena e inventario, y confirma acciones con un `action_id` idempotente. Dos solicitudes de recoger la misma casilla solo pueden producir un ganador. El host toma un estado consistente al terminar el paso de simulación y lo publica a 20 Hz. El cliente interpola entre dos instantáneas confirmadas y retiene la última pose si se queda sin muestras. El MVP prescinde de predicción y rollback. Una entrada vencida se vuelve neutra. Al desconectar se retira la presencia del jugador y se informa a los demás. La reconexión recibe una instantánea completa, que el cliente aplica tras validar todos sus fragmentos.
+
+### Puntos de integración comprobados en código
+
+| Área | Punto actual y trabajo pendiente |
+|---|---|
+| Tick | `rust/crates/ac-recomp/src/lib.rs` registra los hooks HLE y ejecuta el juego. En `ac-decomp/src/game/m_play.c`, `play_main` invoca `Game_play_move` antes de `Game_play_draw`. El adaptador debe resolver los símbolos para `GAFE01` revisión 0, consumir intenciones antes del paso de simulación y publicar datos propios después. |
+| Jugadores | `rust/crates/gc-runtime/src/pad.rs` ya ofrece `PadShared::set_remote` y `PADRead` publica cuatro puertos. `ac-decomp/src/game/m_player_lib.c` obtiene el primer actor en `get_player_actor_withoutCheck` y `m_actor.c` crea un jugador en la escena. El MVP necesita actores de visita aparte, simulación de movimiento y colisión en el host y una réplica visual por visitante. |
+| Hora y clima | `ac-decomp/src/game/m_time.c::mTM_time` actualiza `Common_Get(time.rtc_time)`. `m_kankyo.c` y `m_kankyo_weather.c_inc` mantienen el clima observable consultado vía `mEnv_NowWeather`. El cliente necesita aplicar ambos valores a sus consumidores en el punto de actualización, con las decisiones locales de reloj y clima suspendidas durante la visita. |
+| Stock y objetos | `ac-decomp/src/game/m_shop.c` maneja el stock y su presentación. Verificar la generación, `mSP_ShopSaleReport` y `mSP_SetGoods2ReservedPoint`. Para objetos, `mFI_BkNumtoUtFGTop` permite observar las celdas y `mFI_UtNumtoFGSet_common` es un punto de escritura. La acción debe validar alcance, inventario y ocupación, aplicar el cambio confirmado en el hilo del juego y actualizar las listas que lo dibujan. |
+| Guardado | `rust/crates/gc-runtime/src/memcard.rs` acepta `AC_MEMCARD`. Las primeras sesiones se ejecutarán con una copia explícita por proceso, sin migración automática ni cambios a la lógica vanilla. Los cambios de visitantes se mantienen en la sesión. Cada prueba comprobará el SHA-256 del guardado original antes y después. |
+
+La rama `multiplayer` de ACGC-PC-Multiplayer separa la réplica de jugadores en `pc_remote_player.c`, la resolución de acciones en `pc_net_game.c` y los servicios del dedicado en `pc_dedicated.c`. `pcnetgame_handle_host_move` retransmite posiciones del cliente, así que el port Rust debe aportar su propio paso autoritativo a partir de ejes y botones. [Revisión consultada](https://github.com/vsimochi/ACGC-PC-Multiplayer/tree/e44f2e04ab931f480f9e124fdbf234a825b670b9/pc/src)
+
+`--host` y `--dedicated` deben usar el mismo motor autoritativo. El dedicado reutilizará la ruta sin ventana de `rust/crates/ac-recomp/src/bin/preflight.rs` como referencia de arranque y requerirá un modo de entrada al pueblo sin jugador local, además de su propia tarjeta en `servers/<id>/` y un cierre controlado. El despliegue dedicado puede usar el mismo transporte TCP para LAN bajo otra configuración. La opción de relay se deja para pruebas de conectividad. La documentación de Purr describe un componente de Unity y un relay compartido para desarrollo. Falta confirmar una integración Rust compatible. [Purr Transport](https://purrnet.dev/docs/systems-and-modules/transports/purr-transport)
+
+### Prueba de integración prevista
+
+En CI, iniciar un host en `127.0.0.1:0` y dos clientes. Con relojes y fixture controlados, enviar ejes desde A y comprobar que host y B reciben la misma posición confirmada. Recoger un objeto desde A, verificar su ausencia en ambos clientes y comprobar que repetir la acción conserva un único objeto en el inventario del ganador. Confirmar igualdad de hora, clima y stock. Cerrar A, esperar `PlayerLeft`, verificar que B sigue recibiendo actualizaciones y reconectar A con una instantánea completa. La prueba de protocolo puede usar un estado sintético. La aceptación del MVP requiere repetir la secuencia con el adaptador del invitado y verificar actores y celdas del pueblo real mediante observación sin ventana.
 
 ## Guardado, reconexión y operación
 

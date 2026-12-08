@@ -86,6 +86,38 @@ fn path() -> PathBuf {
         .unwrap_or_else(default_path)
 }
 
+/// Path used by the host's data panel.
+pub fn storage_path() -> PathBuf {
+    path()
+}
+
+/// Validate one complete persisted snapshot and copy its contents to a new backup.
+/// The running game can keep saving atomically to its own path.
+pub fn backup_persisted() -> Result<PathBuf, String> {
+    backup_at(&path())
+}
+
+fn backup_at(source: &Path) -> Result<PathBuf, String> {
+    let snapshot = load_from(source)?.ok_or("Todavía no hay una tarjeta guardada")?;
+    let root = source.with_file_name("copias");
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    for sequence in 1..=1000 {
+        let folder = root.join(format!("{sequence:04}"));
+        match std::fs::create_dir(&folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+        let destination = folder.join("slotA.bin");
+        if let Err(error) = save_to(&snapshot, &destination) {
+            let _ = std::fs::remove_dir(&folder);
+            return Err(error);
+        }
+        return Ok(destination);
+    }
+    Err("La carpeta contiene 1000 copias".into())
+}
+
 fn default_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -454,6 +486,49 @@ mod persistence_tests {
     }
 
     #[test]
+    fn backup_keeps_original_and_rejects_bad_checksum() {
+        let directory = std::env::temp_dir().join(format!(
+            "ac-card-backup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("slotA.bin");
+        assert!(backup_at(&source).is_err());
+        let mut card = empty_card(false);
+        let mut entry = Entry::default();
+        entry.name[..4].copy_from_slice(b"Town");
+        entry.game = GAME_ID;
+        entry.company = COMPANY_ID;
+        entry.data = vec![0x5A; SECTOR_SIZE as usize];
+        card.files[0] = Some(entry);
+        save_to(&card, &source).unwrap();
+        let original = std::fs::read(&source).unwrap();
+
+        let first = backup_at(&source).unwrap();
+        let second = backup_at(&source).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), original);
+        assert_eq!(std::fs::read(second).unwrap(), original);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+
+        let mut corrupt = original;
+        corrupt[12] ^= 1;
+        std::fs::write(&source, &corrupt).unwrap();
+        assert!(
+            backup_at(&source)
+                .unwrap_err()
+                .contains("checksum mismatch")
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), corrupt);
+        assert_eq!(
+            std::fs::read_dir(directory.join("copias")).unwrap().count(),
+            2
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn probe_busy_retries_recover_and_stop_on_absent_media() {
         let mut results = [BUSY, BUSY, READY].into_iter();
         assert_eq!(
@@ -710,8 +785,7 @@ mod persistence_tests {
         let file = dir.join("slotA.bin");
         let mut files = vec![None; MAX_FILES];
         let mut entry = Entry::default();
-        entry.name[..b"DobutsunomoriP_MURA".len()]
-            .copy_from_slice(b"DobutsunomoriP_MURA");
+        entry.name[..b"DobutsunomoriP_MURA".len()].copy_from_slice(b"DobutsunomoriP_MURA");
         entry.data = vec![0x5a; SECTOR_SIZE as usize];
         files[0] = Some(entry);
         save_to(
@@ -1217,7 +1291,9 @@ pub fn call(c: &mut Ctx, name: &str) -> Option<i32> {
                     .collect();
                 crate::diag::log(format!(
                     "card open request: chan={chan} name={:?} requested_game={:02X?} requested_company={:02X?} name_candidates={same_name:?}",
-                    c_name(&requested_name), g, co
+                    c_name(&requested_name),
+                    g,
+                    co
                 ));
                 match find(&k, &requested_name, g, co) {
                     Some(no) => {
@@ -1226,14 +1302,19 @@ pub fn call(c: &mut Ctx, name: &str) -> Option<i32> {
                         write_fileinfo(m, fi, chan, no as u32, len);
                         crate::diag::log(format!(
                             "card open: chan={chan} file={no} name={:?} game={:02X?} company={:02X?} permission={:#04x} bytes={len} result={READY}",
-                            c_name(&requested_name), entry.game, entry.company, entry.permission
+                            c_name(&requested_name),
+                            entry.game,
+                            entry.company,
+                            entry.permission
                         ));
                         READY
                     }
                     None => {
                         crate::diag::log(format!(
                             "card open: chan={chan} name={:?} requested_game={:02X?} requested_company={:02X?} result={NOFILE}",
-                            c_name(&requested_name), g, co
+                            c_name(&requested_name),
+                            g,
+                            co
                         ));
                         NOFILE
                     }

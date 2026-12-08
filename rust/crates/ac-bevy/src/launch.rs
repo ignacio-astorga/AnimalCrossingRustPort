@@ -10,7 +10,10 @@ const USAGE: &str = "Usage: ac-bevy [--check-disc] [path to GAFE01 disc image]\n
 pub fn disc() -> Result<Option<Disc>, String> {
     let mut args = std::env::args_os().skip(1);
     let mut path = args.next();
-    if path.as_deref().is_some_and(|arg| arg == "--help" || arg == "-h") {
+    if path
+        .as_deref()
+        .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
         println!("{USAGE}");
         return Ok(None);
     }
@@ -19,15 +22,23 @@ pub fn disc() -> Result<Option<Disc>, String> {
         path = args.next();
     }
     if args.next().is_some()
-        || path.as_ref().is_some_and(|arg| arg.to_string_lossy().starts_with("--"))
+        || path
+            .as_ref()
+            .is_some_and(|arg| arg.to_string_lossy().starts_with("--"))
     {
         return Err(USAGE.to_owned());
     }
 
-    let explicit = path.map(PathBuf::from).or_else(|| std::env::var_os("AC_DISC").map(PathBuf::from));
-    let adjacent = std::env::current_exe().ok().map(|exe| exe.with_file_name("game.iso"));
+    let explicit = path
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("AC_DISC").map(PathBuf::from));
+    let adjacent = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("game.iso"));
     if check {
-        let path = explicit.or_else(|| adjacent.filter(|p| p.is_file())).unwrap_or_else(ac_recomp::disc_path);
+        let path = explicit
+            .or_else(|| adjacent.filter(|p| p.is_file()))
+            .unwrap_or_else(ac_recomp::disc_path);
         open_verified(&path)?;
         println!("GAFE01 revision 0 disc recognized: {}", path.display());
         return Ok(None);
@@ -42,7 +53,11 @@ pub fn disc() -> Result<Option<Disc>, String> {
     }
     let cwd = std::env::current_dir().ok();
     let launch_dir = std::env::var_os("AC_LAUNCH_DIR").map(PathBuf::from);
-    let dirs = [adjacent.as_deref().and_then(Path::parent), cwd.as_deref(), launch_dir.as_deref()];
+    let dirs = [
+        adjacent.as_deref().and_then(Path::parent),
+        cwd.as_deref(),
+        launch_dir.as_deref(),
+    ];
     if let Some((path, disc)) = discover_disc(&dirs) {
         return Ok(Some(cache_disc(disc, &path, adjacent.as_deref())));
     }
@@ -69,12 +84,21 @@ fn open_verified(path: &Path) -> Result<Disc, String> {
 fn discover_disc(dirs: &[Option<&Path>]) -> Option<(PathBuf, Disc)> {
     let mut candidates = Vec::new();
     for dir in dirs.iter().flatten() {
-        let Ok(entries) = fs::read_dir(dir) else { continue };
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-                ["iso", "gcm", "ciso"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))
-            }) && path.is_file() {
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ["iso", "gcm", "ciso"]
+                        .iter()
+                        .any(|kind| ext.eq_ignore_ascii_case(kind))
+                })
+                && path.is_file()
+            {
                 candidates.push(path);
             }
         }
@@ -86,7 +110,9 @@ fn discover_disc(dirs: &[Option<&Path>]) -> Option<(PathBuf, Disc)> {
     let mut found = None;
     let mut seen = std::collections::HashSet::new();
     for path in candidates {
-        let Ok(path) = path.canonicalize() else { continue };
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
         if seen.insert(path.clone()) {
             if let Ok(disc) = open_verified(&path) {
                 if found.is_some() {
@@ -107,7 +133,10 @@ fn cache_disc(disc: Disc, source: &Path, adjacent: Option<&Path>) -> Disc {
     match copy_disc(source, target) {
         Ok(cached) => cached,
         Err(error) => {
-            eprintln!("Could not create {}: {error}. Opening the original image.", target.display());
+            eprintln!(
+                "Could not create {}: {error}. Opening the original image.",
+                target.display()
+            );
             disc
         }
     }
@@ -116,9 +145,14 @@ fn cache_disc(disc: Disc, source: &Path, adjacent: Option<&Path>) -> Disc {
 fn copy_disc(source: &Path, target: &Path) -> Result<Disc, String> {
     let stage = target.with_file_name(format!(".game-{}.part", std::process::id()));
     let io_error = |error: std::io::Error| error.to_string();
-    let mut output = OpenOptions::new().write(true).create_new(true).open(&stage).map_err(io_error)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stage)
+        .map_err(io_error)?;
     let result = (|| {
-        std::io::copy(&mut fs::File::open(source).map_err(io_error)?, &mut output).map_err(io_error)?;
+        std::io::copy(&mut fs::File::open(source).map_err(io_error)?, &mut output)
+            .map_err(io_error)?;
         output.sync_all().map_err(io_error)?;
         drop(output);
         open_verified(&stage)?;
@@ -146,7 +180,8 @@ fn pick_disc(title: &str) -> Result<Option<PathBuf>, String> {
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
         .env("AC_PICKER_TITLE", title)
-        .output().map_err(|error| format!("File picker unavailable: {error}\n{USAGE}"))?;
+        .output()
+        .map_err(|error| format!("File picker unavailable: {error}\n{USAGE}"))?;
     if !output.status.success() {
         return Err(format!("File picker failed.\n{USAGE}"));
     }
@@ -159,11 +194,20 @@ fn pick_disc(title: &str) -> Result<Option<PathBuf>, String> {
     use std::os::unix::ffi::OsStringExt;
 
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return Err(format!("No graphical session available. Pass the disc path explicitly.\n{USAGE}"));
+        return Err(format!(
+            "No graphical session available. Pass the disc path explicitly.\n{USAGE}"
+        ));
     }
     let output = Command::new("zenity")
-        .args(["--file-selection", "--title", title, "--file-filter", "GameCube | *.iso *.gcm *.ciso *.ISO *.GCM *.CISO"])
-        .output().map_err(|error| format!("File picker (Zenity) unavailable: {error}\n{USAGE}"))?;
+        .args([
+            "--file-selection",
+            "--title",
+            title,
+            "--file-filter",
+            "GameCube | *.iso *.gcm *.ciso *.ISO *.GCM *.CISO",
+        ])
+        .output()
+        .map_err(|error| format!("File picker (Zenity) unavailable: {error}\n{USAGE}"))?;
     if !output.status.success() {
         if output.status.code() == Some(1) {
             return Ok(None);
@@ -181,10 +225,14 @@ fn verify_disc(disc: &Disc, path: &Path) -> Result<(), String> {
     let invalid = |reason| format!("{}: {reason}\n\n{USAGE}", path.display());
     let mut header = [0u8; 8];
     disc.read(0, &mut header);
-    if &header[..6] != b"GAFE01" || header[6] != 0 || header[7] != 0
+    if &header[..6] != b"GAFE01"
+        || header[6] != 0
+        || header[7] != 0
         || disc.read_u32(0x1c) != 0xc233_9f3d
     {
-        return Err(invalid("Expected Animal Crossing (USA), GAFE01 revision 0."));
+        return Err(invalid(
+            "Expected Animal Crossing (USA), GAFE01 revision 0.",
+        ));
     }
 
     // The guest places the FST near the top of MEM1. Bound both lengths before
@@ -192,7 +240,8 @@ fn verify_disc(disc: &Disc, path: &Path) -> Result<(), String> {
     let offset = disc.read_u32(0x424);
     let length = disc.read_u32(0x428);
     let reserved = disc.read_u32(0x42c);
-    if offset < 0x2440 || !(12..=0x10_0000).contains(&length)
+    if offset < 0x2440
+        || !(12..=0x10_0000).contains(&length)
         || !(length..=0x10_0000).contains(&reserved)
     {
         return Err(invalid("Disc filesystem header is invalid."));

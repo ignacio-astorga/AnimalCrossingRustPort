@@ -1,6 +1,6 @@
 # Asignación de entrada por slot
 
-El runtime entrega cuatro estados de mando a `PADRead`, uno por puerto GameCube. Cada `PlayerSlot` contiene ID 0–3, origen (`Auto`, `Keyboard`, `Gamepad(n)`, `Network` o `None`), estado PAD, flancos de botones y marca local/remota. El juego recibe únicamente el estado PAD. Esta tarea no crea otro jugador, viewport ni conexión de red.
+El runtime entrega cuatro estados de mando a `PADRead`, uno por puerto GameCube. Cada `PlayerSlot` contiene ID 0–3, origen (`Auto`, `Keyboard`, `Gamepad(n)`, `Network` o `None`), estado PAD, flancos de botones y marca local/remota. El juego recibe únicamente el estado PAD. El modo de pantalla dividida usa el puerto 1 para la cámara de observación. La lógica original del residente sigue leyendo el puerto 0.
 
 `settings.json` acepta `players` como arreglo de cuatro dispositivos. Ejemplo:
 
@@ -10,9 +10,11 @@ El runtime entrega cuatro estados de mando a `PADRead`, uno por puerto GameCube.
 }
 ```
 
-Un archivo existente sin `players` mantiene el comportamiento anterior: slot 0 `Auto` (teclado, ratón y mandos conectados); slots 1–3 `None`. `Auto` excluye mandos reservados por otros slots. Si dos slots piden el mismo `Gamepad(n)`, la primera asignación prevalece y la segunda queda `None` al cargar. `Gamepad(n)` es el ordinal cero basado en la lista de mandos conectados durante **esta sesión**, no una identidad persistente de hardware. La desconexión pone el estado del slot en neutro; al reconectar un mando en ese ordinal, vuelve a leerlo. Si el orden cambia por conectar varios dispositivos, revisa la asignación. Las deadzones y bindings siguen en `controls.json`, compartidos por los slots locales; todavía no hay bindings ni acordes independientes por jugador.
+Un archivo anterior sin `players` conserva el puerto 0 en **Automático**. Los demás puertos quedan desactivados. Automático reúne teclado y mandos no asignados a otro puerto. El menú **F2** cambia el dispositivo de cada vista durante la sesión. Si un mando ya está reservado, el selector lo omite para la otra vista.
 
-La asignación se carga al inicio de la sesión. El sistema de input lee el recurso `Settings` cada frame, de modo que una futura UI puede modificar la asignación en runtime, pero editar `settings.json` externamente no provoca hot reload. `Network` reserva el slot para `PadShared::set_remote`; no existe transporte ni autenticación en esta tarea. El preflight y `AC_PAD_SCRIPT` siguen inyectando solo en el puerto 0.
+`Gamepad(n)` guarda el ordinal de conexión. Durante una sesión, el registro retiene la posición del mando al desconectarlo y lo vuelve a activar cuando Bevy recupera su entidad. Entre arranques el orden depende del sistema. El menú muestra el nombre y el estado de conexión para confirmar una asignación. Las opciones se guardan en `settings.json`; cada vista conserva sus bindings en `controls.json`.
+
+`Network` reserva el puerto para `PadShared::set_remote`. El prototipo TCP del directorio `net/` usa un estado de prueba. Conectarlo a los actores del pueblo es trabajo posterior. `AC_PAD_SCRIPT` sigue inyectando en el puerto 0.
 
 ## Verificación de código
 
@@ -20,4 +22,4 @@ La asignación se carga al inicio de la sesión. El sistema de input lee el recu
 - `ac-bevy` prueba serialización, recarga y defaults de la sección `players`.
 - Compilar y correr Miri sobre los módulos tocados. La prueba visual de mandos y hotplug corresponde al usuario.
 
-**Limitaciones:** no se demuestra aún que el juego cree y controle cuatro personajes; `PADRead` expone cuatro estados, pero la lógica del juego puede consumir solo el puerto 0. El ordinal de mando no da asociación estable cuando el orden de hotplug cambia. Antes de split screen se necesita identidad persistente por dispositivo y bindings por slot.
+El puerto de observación mueve una cámara secundaria. El [segundo residente](segundo-residente.md) requiere su propio actor e integración con el movimiento del pueblo.

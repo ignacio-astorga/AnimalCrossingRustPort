@@ -23,7 +23,10 @@ use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_resource as wgpu;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::ViewTarget;
+use crate::observer::Observer;
+use crate::panels::{Panel, ScreenLayout, panels};
 use crate::settings::Framing;
+use crate::texture_pack::{PackCache, Replacement, TexturePack};
 use gc_runtime::gx::{Frame, FrameShared, RT_TAG, TevState};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -51,21 +54,26 @@ use wgpu::{
 #[extract_app(RenderApp)]
 pub struct GxLink(pub Arc<FrameShared>);
 
-pub struct GxRenderPlugin;
+pub struct GxRenderPlugin(pub Option<Arc<TexturePack>>);
 
 impl Plugin for GxRenderPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((ExtractResourcePlugin::<GxLink>::default(), ExtractResourcePlugin::<crate::settings::Settings>::default()));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
-        render_app.init_resource::<GxState>().add_systems(Core3d, gx_pass.in_set(Core3dSystems::PostProcess));
+        render_app
+            .insert_resource(GxState { game_textures: GameTextureCache { pack: self.0.clone().map(PackCache::new), ..default() }, ..default() })
+            .add_systems(Core3d, gx_pass.in_set(Core3dSystems::PostProcess));
     }
 }
 
 #[derive(Resource, Default)]
 struct GxState {
     gpu: Option<Gpu>,
+    game_textures: GameTextureCache,
     shown: u64,
     shown_aspect: Option<f32>,
+    observer_gpu: Option<Gpu>,
+    shown_controls: Option<(ScreenLayout, Framing, u32, u32, u32, u32)>,
 }
 
 const TEV_UNIFORM_SIZE: u64 = 640;
@@ -80,6 +88,7 @@ const EFB_COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const EFB_DEPTH: TextureFormat = TextureFormat::Depth32Float;
 const CONSOLE_ASPECT: f32 = 4.0 / 3.0;
 const MAX_WIDE_ASPECT: f32 = 2.5;
+const HD_GPU_BUDGET: usize = 256 << 20;
 
 /// Every input that can affect the GX pipeline set is part of its cache identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -133,6 +142,16 @@ fn viewport_clip_scale(mode: gc_runtime::gx::ViewportMode, aspect: f32, zoom: f3
     }
 }
 
+fn observer_clip_offset(batch: &gc_runtime::gx::Batch, efb_width: f32, horizontal_scale: f32, eye_offset: f32) -> f32 {
+    if eye_offset == 0.0 || batch.is_orthographic() || batch.viewport_mode != gc_runtime::gx::ViewportMode::Widescreen {
+        return 0.0;
+    }
+    // Translating the eye along view X adds a constant before the perspective divide,
+    // so geometry near the camera moves farther on screen than the background.
+    let offset = -eye_offset * batch.proj[0] * (2.0 * batch.viewport[0] / efb_width) * horizontal_scale;
+    if offset.is_finite() { offset } else { 0.0 }
+}
+
 struct Target {
     _tex: Texture,
     view: TextureView,
@@ -160,6 +179,32 @@ struct GameTexture {
     view: TextureView,
     sampler_key: (u8, u8, bool),
     used: u64,
+    hd_bytes: usize,
+    retry_hd: bool,
+}
+
+/// Texture images are immutable and can be shared by both views. EFB copies and
+/// draw uniforms remain in each view's own Gpu.
+#[derive(Default)]
+struct GameTextureCache {
+    textures: HashMap<u64, GameTexture>,
+    pack: Option<PackCache>,
+    hd_gpu_bytes: usize,
+    tick: u64,
+}
+
+impl GameTextureCache {
+    fn begin_frame(&mut self) {
+        self.tick += 1;
+        if self.tick % 60 == 0 {
+            let cutoff = self.tick.saturating_sub(600);
+            self.textures.retain(|_, texture| {
+                let keep = texture.used >= cutoff && !texture.retry_hd;
+                if !keep { self.hd_gpu_bytes -= texture.hd_bytes; }
+                keep
+            });
+        }
+    }
 }
 
 struct Gpu {
@@ -190,14 +235,12 @@ struct Gpu {
     xfb: Option<Target>,
     /// EFB-copy textures by destination address.
     rts: HashMap<u32, Target>,
-    textures: HashMap<u64, GameTexture>,
     samplers: HashMap<(u8, u8, bool), Sampler>,
     white: TextureView,
     vertex_buf: Option<Buffer>,
     index_buf: Option<Buffer>,
     tev_buf: Option<Buffer>,
     copy_buf: Buffer,
-    tick: u64,
 }
 
 fn shader(device: &RenderDevice, label: &str, src: &str) -> ShaderModule {
@@ -308,7 +351,7 @@ fn color_target(blend: u32) -> ColorTargetState {
     ColorTargetState { format: EFB_COLOR, blend: state, write_mask }
 }
 
-fn tev_bytes(t: &TevState, clip_scale: [f32; 2]) -> Vec<u8> {
+fn tev_bytes(t: &TevState, clip_scale: [f32; 2], clip_offset: f32) -> Vec<u8> {
     let mut b = Vec::with_capacity(TEV_STRIDE as usize);
     for st in &t.stages {
         for v in st {
@@ -330,7 +373,7 @@ fn tev_bytes(t: &TevState, clip_scale: [f32; 2]) -> Vec<u8> {
     for v in t.ind.iter().chain(t.ind_cmd.iter()).chain(t.ind_mtx.iter()) {
         b.extend_from_slice(&v.to_le_bytes());
     }
-    for v in [clip_scale[0], clip_scale[1], 0.0, 0.0] {
+    for v in [clip_scale[0], clip_scale[1], clip_offset, 0.0] {
         b.extend_from_slice(&v.to_le_bytes());
     }
     debug_assert_eq!(b.len() as u64, TEV_UNIFORM_SIZE);
@@ -562,14 +605,12 @@ impl Gpu {
             efb: None,
             xfb: None,
             rts: HashMap::new(),
-            textures: HashMap::new(),
             samplers: HashMap::new(),
             white,
             vertex_buf: None,
             index_buf: None,
             tev_buf: None,
             copy_buf,
-            tick: 0,
         };
         // All 8 copy-clear variants up front (small; avoids a stall on first use).
         for k in 0..8u32 {
@@ -781,7 +822,7 @@ impl Gpu {
     }
 
     /// View + sampler for a texture slot key (decoded texture, EFB copy, or white).
-    fn slot(&mut self, device: &RenderDevice, queue: &RenderQueue, frames: &FrameShared, key: Option<u64>) -> (TextureView, Sampler) {
+    fn slot(&mut self, device: &RenderDevice, queue: &RenderQueue, frames: &FrameShared, cache: &mut GameTextureCache, key: Option<u64>) -> (TextureView, Sampler) {
         let Some(key) = key else {
             return (self.white.clone(), self.sampler(device, (0, 0, false)));
         };
@@ -791,8 +832,8 @@ impl Gpu {
             let view = self.rts.get(&(key as u32)).map_or_else(|| self.white.clone(), |t| t.view.clone());
             return (view, s);
         }
-        let tick = self.tick;
-        if let Some(t) = self.textures.get_mut(&key) {
+        let tick = cache.tick;
+        if let Some(t) = cache.textures.get_mut(&key) {
             t.used = tick;
             let (v, sk) = (t.view.clone(), t.sampler_key);
             return (v, self.sampler(device, sk));
@@ -800,7 +841,28 @@ impl Gpu {
         let Some(t) = frames.texture(key) else {
             return (self.white.clone(), self.sampler(device, (0, 0, false)));
         };
-        let size = Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 };
+        let replacement = match (t.replacement_key, cache.pack.as_mut()) {
+            (Some(source), Some(pack)) => pack.replacement(source, tick, device.limits().max_texture_dimension_2d, |bytes| {
+                Self::reserve_hd(&mut cache.textures, &mut cache.hd_gpu_bytes, tick, bytes)
+            }),
+            _ => Replacement::Missing,
+        };
+        let retry_hd = matches!(replacement, Replacement::Deferred);
+        let (view, hd_bytes) = match replacement {
+            Replacement::Ready(hd) => (
+                Self::upload_game_texture(device, queue, hd.width, hd.height, &hd.rgba),
+                hd.rgba.len(),
+            ),
+            _ => (Self::upload_game_texture(device, queue, t.width, t.height, t.rgba()), 0),
+        };
+        let sampler_key = (t.wrap_s, t.wrap_t, t.linear);
+        cache.hd_gpu_bytes += hd_bytes;
+        cache.textures.insert(key, GameTexture { view: view.clone(), sampler_key, used: tick, hd_bytes, retry_hd });
+        (view, self.sampler(device, sampler_key))
+    }
+
+    fn upload_game_texture(device: &RenderDevice, queue: &RenderQueue, width: u32, height: u32, rgba: &[u8]) -> TextureView {
+        let size = Extent3d { width, height, depth_or_array_layers: 1 };
         let tex = device.create_texture(&TextureDescriptor {
             label: Some("gx_texture"),
             size,
@@ -814,14 +876,26 @@ impl Gpu {
         });
         queue.write_texture(
             TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All },
-            t.rgba(),
-            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * t.width), rows_per_image: None },
+            rgba,
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * width), rows_per_image: None },
             size,
         );
-        let view = tex.create_view(&TextureViewDescriptor::default());
-        let sampler_key = (t.wrap_s, t.wrap_t, t.linear);
-        self.textures.insert(key, GameTexture { view: view.clone(), sampler_key, used: tick });
-        (view, self.sampler(device, sampler_key))
+        tex.create_view(&TextureViewDescriptor::default())
+    }
+
+    fn reserve_hd(textures: &mut HashMap<u64, GameTexture>, hd_gpu_bytes: &mut usize, tick: u64, bytes: usize) -> bool {
+        while *hd_gpu_bytes + bytes > HD_GPU_BUDGET {
+            // Protect the current frame's bind groups and avoid churn in a steady scene.
+            let old = textures.iter()
+                .filter(|(_, tex)| tex.hd_bytes != 0 && tex.used < tick.saturating_sub(1))
+                .min_by_key(|(key, tex)| (tex.used, **key))
+                .map(|(&key, _)| key);
+            let Some(old) = old.and_then(|key| textures.remove(&key)) else {
+                return false;
+            };
+            *hd_gpu_bytes -= old.hd_bytes;
+        }
+        true
     }
 
     fn ensure_buffer(device: &RenderDevice, buf: &mut Option<Buffer>, size: u64, usage: BufferUsages, label: &str) {
@@ -838,12 +912,7 @@ impl Gpu {
     /// Replay one GX frame: draws, EFB copies, clears; ends with the XFB updated.
     /// `scale`: internal resolution multiplier (the EFB and every copy are rendered that many
     /// times larger than the console's 640x528 and downsampled for display: supersampling).
-    fn render_frame(&mut self, device: &RenderDevice, queue: &RenderQueue, enc: &mut CommandEncoder, frames: &FrameShared, f: &Frame, scale: u32, viewport: Framing, camera: (f32, f32)) {
-        self.tick += 1;
-        if self.tick % 60 == 0 {
-            let cutoff = self.tick.saturating_sub(600);
-            self.textures.retain(|_, t| t.used >= cutoff);
-        }
+    fn render_frame(&mut self, device: &RenderDevice, queue: &RenderQueue, enc: &mut CommandEncoder, frames: &FrameShared, cache: &mut GameTextureCache, f: &Frame, scale: u32, viewport: Framing, camera: (f32, f32), eye_offset: f32) {
         let scale = scale.clamp(1, 8);
         let efb_size = (f.efb[0] as u32 * scale, f.efb[1] as u32 * scale);
         if self.efb.as_ref().is_none_or(|(c, _)| c.size != efb_size) {
@@ -899,7 +968,8 @@ impl Gpu {
             ranges.push((start..indices.len() as u32, base));
             let (aspect, zoom) = camera;
             let clip_scale = viewport_clip_scale(b.viewport_mode, aspect, zoom);
-            tev.extend_from_slice(&tev_bytes(&b.tev, clip_scale));
+            let offset = observer_clip_offset(b, f.efb[0], clip_scale[0], eye_offset);
+            tev.extend_from_slice(&tev_bytes(&b.tev, clip_scale, offset));
         }
         let vbytes = verts.len() * VERTEX_FLOATS * 4;
         Self::ensure_buffer(device, &mut self.vertex_buf, vbytes as u64, BufferUsages::VERTEX, "gx_vertices");
@@ -933,7 +1003,7 @@ impl Gpu {
             self.tev_pipeline(device, key);
             let key = b.tev.textures;
             if !groups.contains_key(&key) {
-                let slots: Vec<(TextureView, Sampler)> = key.iter().map(|k| self.slot(device, queue, frames, *k)).collect();
+                let slots: Vec<(TextureView, Sampler)> = key.iter().map(|k| self.slot(device, queue, frames, cache, *k)).collect();
                 let mut entries = vec![BindGroupEntry {
                     binding: 0,
                     resource: BindingResource::Buffer(BufferBinding { buffer: &tbuf, offset: 0, size: NonZeroU64::new(TEV_UNIFORM_SIZE) }),
@@ -1072,9 +1142,8 @@ impl Gpu {
     }
 
     /// Show the XFB in the window (4:3, letterboxed).
-    fn blit(&mut self, device: &RenderDevice, queue: &RenderQueue, enc: &mut CommandEncoder, target: &ViewTarget, gamma: f32, framing: Framing, aspect: f32) {
-        let size = target.main_texture().size();
-        let ([x, y, w, h], [u, v]) = output_geometry(size.width as f32, size.height as f32, framing, aspect);
+    fn blit(&mut self, device: &RenderDevice, queue: &RenderQueue, enc: &mut CommandEncoder, target: &ViewTarget, gamma: f32, framing: Framing, aspect: f32, panel: Panel, clear: bool) {
+        let ([x, y, w, h], [u, v]) = output_geometry(panel.width as f32, panel.height as f32, framing, aspect);
         let disp = [gamma, u, v, 0.0].map(f32::to_le_bytes);
         queue.write_buffer(&self.display_buf, 0, disp.as_flattened());
         let format = target.main_texture_format();
@@ -1100,14 +1169,18 @@ impl Gpu {
                 view: target.main_texture_view(),
                 depth_slice: None,
                 resolve_target: None,
-                ops: Operations { load: LoadOp::Clear(wgpu_types::Color::BLACK), store: StoreOp::Store },
+                ops: Operations {
+                    load: if clear { LoadOp::Clear(wgpu_types::Color::BLACK) } else { LoadOp::Load },
+                    store: StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_viewport(x, y, w, h, 0.0, 1.0);
+        pass.set_viewport(panel.x as f32 + x, panel.y as f32 + y, w, h, 0.0, 1.0);
+        pass.set_scissor_rect(panel.x, panel.y, panel.width, panel.height);
         pass.set_pipeline(&self.blit_pipelines[&format]);
         pass.set_bind_group(0, self.blit_group.as_ref().unwrap(), &[]);
         pass.draw(0..3, 0..1);
@@ -1121,29 +1194,50 @@ fn gx_pass(
     queue: Res<RenderQueue>,
     mut st: ResMut<GxState>,
     settings: Option<Res<crate::settings::Settings>>,
+    observer: Option<Res<Observer>>,
     mut ctx: RenderContext,
 ) {
     let target = view.into_inner();
     let Some(link) = link else { return };
-    let GxState { gpu, shown, shown_aspect } = &mut *st;
+    let GxState { gpu, game_textures, shown, shown_aspect, observer_gpu, shown_controls } = &mut *st;
     let (gamma, framing, zoom) = settings.as_ref().map_or((1.0, Framing::Fit, 1.0), |s| {
         (s.gamma, s.framing, s.camera_zoom as f32 / 100.0)
     });
     let scale = settings.as_ref().map_or(1, |s| s.internal_res);
-    let gpu = gpu.get_or_insert_with(|| Gpu::new(&device, &queue, framing, scale));
+    let layout = settings.as_ref().map_or(ScreenLayout::Single, |s| s.screen_layout);
     let size = target.main_texture().size();
-    let aspect = presentation_aspect(size.width as f32, size.height as f32, framing);
+    let [Some(primary), secondary] = panels(size.width, size.height, layout) else {
+        return;
+    };
+    let gpu = gpu.get_or_insert_with(|| Gpu::new(&device, &queue, framing, scale));
+    let aspect = presentation_aspect(primary.width as f32, primary.height as f32, framing);
     let clip_scale = camera_clip_scale(aspect, zoom, false);
     let smooth_acres = settings.as_ref().is_some_and(|s| s.smooth_acres) && clip_scale != [1.0, 1.0];
     gc_runtime::view_options::set_projection(clip_scale, smooth_acres);
+
     let n = link.0.count();
-    if n != *shown {
+    let key = (layout, framing, scale, zoom.to_bits(), primary.width, primary.height);
+    let frame = (n != 0 && (n != *shown || Some(key) != *shown_controls)).then(|| link.0.latest());
+    let enc = ctx.command_encoder();
+    if let Some(frame) = &frame {
         *shown = n;
+        *shown_controls = Some(key);
         *shown_aspect = Some(aspect);
-        let f = link.0.latest();
-        gpu.render_frame(&device, &queue, ctx.command_encoder(), &link.0, &f, scale, framing, (aspect, zoom));
+        game_textures.begin_frame();
+        gpu.render_frame(&device, &queue, enc, &link.0, game_textures, frame, scale, framing, (aspect, zoom), 0.0);
     }
-    gpu.blit(&device, &queue, ctx.command_encoder(), target, gamma, framing, shown_aspect.unwrap_or(aspect));
+    gpu.blit(&device, &queue, enc, target, gamma, framing, shown_aspect.unwrap_or(aspect), primary, true);
+
+    if let (Some(panel), Some(observer)) = (secondary, observer.as_ref()) {
+        let scale = scale.min(2);
+        let gpu = observer_gpu.get_or_insert_with(|| Gpu::new(&device, &queue, Framing::Fit, scale));
+        if let Some(frame) = &frame {
+            gpu.render_frame(&device, &queue, enc, &link.0, game_textures, frame, scale, Framing::Fit, (CONSOLE_ASPECT, zoom), observer.eye_offset);
+        }
+        gpu.blit(&device, &queue, enc, target, gamma, Framing::Fit, CONSOLE_ASPECT, panel, false);
+    } else {
+        *observer_gpu = None;
+    }
 }
 
 #[cfg(test)]
@@ -1153,6 +1247,34 @@ mod tests {
     fn noop_gpu() -> (RenderDevice, RenderQueue) {
         let (device, queue) = ::wgpu::Device::noop(&::wgpu::DeviceDescriptor::default());
         (RenderDevice::new(device), RenderQueue::new(queue))
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "wgpu device")]
+    fn uploads_decoded_hd_texture_with_its_dimensions() {
+        let hd = crate::texture_pack::tests::decoded_bc1_fixture();
+        assert_eq!(hd.rgba, [255, 0, 0, 255].repeat(12));
+        let (device, queue) = noop_gpu();
+        let view = Gpu::upload_game_texture(&device, &queue, hd.width, hd.height, &hd.rgba);
+        assert_eq!((view.texture().width(), view.texture().height()), (6, 2));
+    }
+
+    #[test]
+    fn observer_translation_preserves_overlays_and_moves_nearby_vertices_farther() {
+        use gc_runtime::gx::{Batch, ViewportMode};
+        let mut batch = Batch::default();
+        batch.proj[0] = 2.0;
+        batch.viewport[0] = 320.0;
+
+        let delta = observer_clip_offset(&batch, 640.0, 0.5, 20.0);
+        assert_eq!(delta, -20.0);
+        assert!((delta / 50.0).abs() > (delta / 500.0).abs());
+        assert_eq!(observer_clip_offset(&batch, 640.0, 0.5, 0.0), 0.0);
+
+        for mode in [ViewportMode::Pillarbox, ViewportMode::Stretch] {
+            batch.viewport_mode = mode;
+            assert_eq!(observer_clip_offset(&batch, 640.0, 1.0, 20.0), 0.0);
+        }
     }
 
     #[test]

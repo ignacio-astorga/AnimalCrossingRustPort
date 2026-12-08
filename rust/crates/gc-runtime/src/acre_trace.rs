@@ -5,7 +5,7 @@
 
 use crate::{Ctx, RAM_SIZE};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 pub const HOOKS: &[(u32, &str)] = &[
@@ -16,6 +16,8 @@ pub const HOOKS: &[(u32, &str)] = &[
     (0x818B_3650, "aFD_DrawBg"),
     (0x818B_369C, "aFD_DrawXluBg"),
     (0x818B_3B68, "Bg_Draw_Actor_draw"),
+    (0x818A_4590, "aBC_setupActor"),
+    (0x8180_5670, "Actor_info_make_actor"),
 ];
 
 // GAFE01 Rev. 0 foresta.rel addresses, derived from ac-decomp symbols.txt and REL BSS base.
@@ -30,8 +32,10 @@ static ENABLED: OnceLock<bool> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static DRAW_FRAME: AtomicU64 = AtomicU64::new(0);
+static TRACE_UNTIL_DRAW_FRAME: AtomicU64 = AtomicU64::new(0);
 static CURRENT_BX: AtomicI64 = AtomicI64::new(i64::MIN);
 static CURRENT_BZ: AtomicI64 = AtomicI64::new(i64::MIN);
+static BAD_POSITION_LOGGED: AtomicBool = AtomicBool::new(false);
 static OPAQUE_LISTS: AtomicU64 = AtomicU64::new(0);
 static TRANSLUCENT_LISTS: AtomicU64 = AtomicU64::new(0);
 static ADJACENT_NOT_READY: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +49,8 @@ static LAST_XLU_BX: AtomicI64 = AtomicI64::new(-1);
 static LAST_XLU_BZ: AtomicI64 = AtomicI64::new(-1);
 static LAST_XLU_STATE: AtomicU64 = AtomicU64::new(2);
 static LAST_XLU_ADJACENT: AtomicU64 = AtomicU64::new(0);
+static BIRTH_SETUP_DEPTH: AtomicU64 = AtomicU64::new(0);
+const LINE_LIMIT: u64 = 20_000;
 
 fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("AC_ACRE_TRACE").is_some_and(|v| v == "1"))
@@ -56,6 +62,12 @@ fn elapsed_ms() -> f64 {
 
 fn emit(message: impl FnOnce(f64) -> String) {
     let sequence = SEQUENCE.fetch_add(1, Relaxed);
+    if sequence >= LINE_LIMIT {
+        if sequence == LINE_LIMIT {
+            crate::diag::log("acre-trace: reached 20000 lines".into());
+        }
+        return;
+    }
     let time = elapsed_ms();
     crate::diag::log(format!(
         "acre-trace seq={sequence} t_ms={:.3} {}",
@@ -67,6 +79,12 @@ fn emit(message: impl FnOnce(f64) -> String) {
 fn span(addr: u32, bytes: usize) -> bool {
     addr & 3 == 0
         && (0x8000_0000..0x8400_0000).contains(&addr)
+        && gc_core::ram_off(addr)
+            .is_some_and(|offset| offset.checked_add(bytes).is_some_and(|end| end <= RAM_SIZE))
+}
+
+fn memory_span_bytes(addr: u32, bytes: usize) -> bool {
+    (0x8000_0000..0x8400_0000).contains(&addr)
         && gc_core::ram_off(addr)
             .is_some_and(|offset| offset.checked_add(bytes).is_some_and(|end| end <= RAM_SIZE))
 }
@@ -138,20 +156,22 @@ pub fn log_refresh(c: &mut Ctx) {
         return;
     }
     let position = c.gpr(3);
-    let pos_ok = span(position, 12);
-    let (x, z) = if pos_ok {
-        (
-            f32::from_bits(read(c, position, 4).unwrap_or_default()),
-            f32::from_bits(read(c, position + 8, 4).unwrap_or_default()),
-        )
-    } else {
-        (f32::NAN, f32::NAN)
-    };
-    let (bx, bz) = if x.is_finite() && z.is_finite() {
-        ((x / ACRE_SIZE) as i32, (z / ACRE_SIZE) as i32)
-    } else {
-        (-1, -1)
-    };
+    if !span(position, 12) {
+        if !BAD_POSITION_LOGGED.swap(true, Relaxed) {
+            emit(|t| {
+                format!(
+                    "ACRE_POSITION_UNREADABLE gpr3={position:#x} t_ms={t:.3}; position argument was not treated as an acre ID"
+                )
+            });
+        }
+        return;
+    }
+    let x = f32::from_bits(read(c, position, 4).unwrap_or_default());
+    let z = f32::from_bits(read(c, position + 8, 4).unwrap_or_default());
+    if !x.is_finite() || !z.is_finite() {
+        return;
+    }
+    let (bx, bz) = ((x / ACRE_SIZE) as i32, (z / ACRE_SIZE) as i32);
     let old_bx = CURRENT_BX.swap(i64::from(bx), Relaxed) as i32;
     let old_bz = CURRENT_BZ.swap(i64::from(bz), Relaxed) as i32;
     if old_bx != bx || old_bz != bz {
@@ -163,12 +183,40 @@ pub fn log_refresh(c: &mut Ctx) {
         let state = slots(c)
             .map(|(s, _)| slot_summary(&s))
             .unwrap_or_else(|| "slots=unavailable".into());
+        TRACE_UNTIL_DRAW_FRAME.store(DRAW_FRAME.load(Relaxed) + 3, Relaxed);
         emit(|t| {
             format!(
                 "ACRE_TRANSITION phase={phase} from=({old_bx},{old_bz}) to=({bx},{bz}) pos=({x:.2},{z:.2}) request_order=refresh-before-mFI_DmaBg t_ms={t:.3} {state}"
             )
         });
     }
+}
+
+/// Trace the existing wide-view retention decision without changing its result.
+pub fn log_actor_delete_check(c: &mut Ctx, retained_by_port: bool) {
+    if !enabled() || DRAW_FRAME.load(Relaxed) > TRACE_UNTIL_DRAW_FRAME.load(Relaxed) {
+        return;
+    }
+    let actor = c.gpr(3);
+    if !memory_span_bytes(actor, 0x24) {
+        return;
+    }
+    let (name, bx, bz, state) = (
+        c.ld(u64::from(actor + 6), 2) as u16,
+        c.ld(u64::from(actor + 8), 1) as u8 as i8,
+        c.ld(u64::from(actor + 9), 1) as u8 as i8,
+        c.ld(u64::from(actor + 0x20), 4) as u32,
+    );
+    let current = (
+        CURRENT_BX.load(Relaxed) as i32,
+        CURRENT_BZ.load(Relaxed) as i32,
+    );
+    emit(|t| {
+        format!(
+            "ACTOR_DELETE_CHECK ptr={actor:#x} name_id={name:#06x} acre=({bx},{bz}) current={:?} state={state:#x} port_retained={retained_by_port} t_ms={t:.3}",
+            current
+        )
+    });
 }
 
 pub fn call(c: &mut Ctx, addr: u32) -> Option<bool> {
@@ -254,6 +302,9 @@ pub fn call(c: &mut Ctx, addr: u32) -> Option<bool> {
             );
             let adjacent =
                 (bx - current.0).abs() <= 1 && (bz - current.1).abs() <= 1 && (bx, bz) != current;
+            let detail = list != 0
+                && (DRAW_FRAME.load(Relaxed) <= TRACE_UNTIL_DRAW_FRAME.load(Relaxed)
+                    || (adjacent && slot_ready != Some(true)));
             let state = match slot_ready {
                 Some(true) => 1,
                 Some(false) => 0,
@@ -272,16 +323,18 @@ pub fn call(c: &mut Ctx, addr: u32) -> Option<bool> {
                 LAST_XLU_STATE.store(state, Relaxed);
                 LAST_XLU_ADJACENT.store(u64::from(adjacent), Relaxed);
             }
-            emit(|t| {
-                format!(
-                    "BG_LIST_LOOKUP kind={} acre=({bx},{bz}) ptr={list:#x} slot_state={slot_state} adjacent={adjacent} t_ms={t:.3}",
-                    if addr == 0x8183_67E0 {
-                        "opaque"
-                    } else {
-                        "translucent"
-                    }
-                )
-            });
+            if detail {
+                emit(|t| {
+                    format!(
+                        "BG_LIST_LOOKUP kind={} acre=({bx},{bz}) ptr={list:#x} slot_state={slot_state} adjacent={adjacent} t_ms={t:.3}",
+                        if addr == 0x8183_67E0 {
+                            "opaque"
+                        } else {
+                            "translucent"
+                        }
+                    )
+                });
+            }
             Some(true)
         }
         // These functions are the exact points where the background Gfx pointer is emitted as
@@ -306,6 +359,8 @@ pub fn call(c: &mut Ctx, addr: u32) -> Option<bool> {
                     LAST_XLU_ADJACENT.load(Relaxed) != 0,
                 )
             };
+            let detail = DRAW_FRAME.load(Relaxed) <= TRACE_UNTIL_DRAW_FRAME.load(Relaxed)
+                || (adjacent && state != 1);
             c.call_orig(addr);
             if ptr != 0 && ptr == last_ptr {
                 let slot_state = match state {
@@ -321,14 +376,16 @@ pub fn call(c: &mut Ctx, addr: u32) -> Option<bool> {
                 if adjacent && state != 1 {
                     ADJACENT_NOT_READY.fetch_add(1, Relaxed);
                 }
-                emit(|t| {
-                    format!(
-                        "BG_DISPLAY_LIST_EMIT kind={} acre=({bx},{bz}) ptr={ptr:#x} slot_state={slot_state} adjacent={adjacent} draw_frame={} t_ms={t:.3}",
-                        if opaque { "opaque" } else { "translucent" },
-                        DRAW_FRAME.load(Relaxed)
-                    )
-                });
-            } else if ptr != 0 {
+                if detail {
+                    emit(|t| {
+                        format!(
+                            "BG_DISPLAY_LIST_EMIT kind={} acre=({bx},{bz}) ptr={ptr:#x} slot_state={slot_state} adjacent={adjacent} draw_frame={} t_ms={t:.3}",
+                            if opaque { "opaque" } else { "translucent" },
+                            DRAW_FRAME.load(Relaxed)
+                        )
+                    });
+                }
+            } else if ptr != 0 && detail {
                 emit(|t| {
                     format!(
                         "BG_DISPLAY_LIST_EMIT kind={} ptr={ptr:#x} acre=unmatched draw_frame={} t_ms={t:.3}",
@@ -356,6 +413,67 @@ pub fn call(c: &mut Ctx, addr: u32) -> Option<bool> {
                     "BG_DRAW_SUMMARY draw_frame={frame} opaque_lists_emitted={opaque} translucent_lists_emitted={translucent} adjacent_lists_emitted_without_loaded_slot={early} t_ms={t:.3}"
                 )
             });
+            Some(true)
+        }
+        // Nookery's borderless-acres implementation calls this setup routine for adjacent blocks
+        // when the player changes quadrant. Trace the stock port's calls to establish whether
+        // those neighboring actors are born at all; do not initiate extra setup here.
+        0x818A_4590 => {
+            let (controller, game) = (c.gpr(3), c.gpr(4));
+            // GAFE01's setup routine reads GAME_PLAY::block_table rather than receiving coordinates.
+            let (bx, bz) = if memory_span_bytes(game, 0xe6) {
+                (
+                    c.ld(u64::from(game + 0xe4), 1) as i8 as i32,
+                    c.ld(u64::from(game + 0xe5), 1) as i8 as i32,
+                )
+            } else {
+                (-1, -1)
+            };
+            let current = (
+                CURRENT_BX.load(Relaxed) as i32,
+                CURRENT_BZ.load(Relaxed) as i32,
+            );
+            let depth = BIRTH_SETUP_DEPTH.fetch_add(1, Relaxed);
+            if depth == 0 {
+                emit(|t| {
+                    format!(
+                        "ACTOR_BLOCK_SETUP_BEGIN controller={controller:#x} game={game:#x} target=({bx},{bz}) current={current:?} adjacent={} t_ms={t:.3}",
+                        (bx - current.0).abs() <= 1
+                            && (bz - current.1).abs() <= 1
+                            && (bx, bz) != current
+                    )
+                });
+            }
+            c.call_orig(addr);
+            BIRTH_SETUP_DEPTH.fetch_sub(1, Relaxed);
+            if depth == 0 {
+                emit(|t| {
+                    format!(
+                        "ACTOR_BLOCK_SETUP_END target=({bx},{bz}) current={current:?} t_ms={t:.3}"
+                    )
+                });
+            }
+            Some(true)
+        }
+        // Record each actor returned by the existing acre setup routine so tree/prop creation
+        // can be distinguished from background display-list availability.
+        0x8180_5670 if BIRTH_SETUP_DEPTH.load(Relaxed) > 0 => {
+            let requested_profile = c.gpr(5) as u16;
+            c.call_orig(addr);
+            let actor = c.gpr(3);
+            if actor != 0 && memory_span_bytes(actor, 0x0A) {
+                let (profile, name, bx, bz) = (
+                    c.ld(u64::from(actor), 2) as u16,
+                    c.ld(u64::from(actor + 6), 2) as u16,
+                    c.ld(u64::from(actor + 8), 1) as u8 as i8,
+                    c.ld(u64::from(actor + 9), 1) as u8 as i8,
+                );
+                emit(|t| {
+                    format!(
+                        "ACTOR_BIRTH actor={actor:#x} requested_profile={requested_profile} profile={profile} name_id={name:#06x} acre=({bx},{bz}) t_ms={t:.3}"
+                    )
+                });
+            }
             Some(true)
         }
         _ => None,

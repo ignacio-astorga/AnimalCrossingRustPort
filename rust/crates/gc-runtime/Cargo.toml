@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 gc-core = { path = "../gc-core" }
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 # Native sampling profiler for the probe (suspend thread, read RIP, symbolize via dbghelp).
 [target.'cfg(windows)'.dependencies]

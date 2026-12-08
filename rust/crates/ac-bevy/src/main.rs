@@ -8,25 +8,34 @@
 //!
 //! Controls (port 1): arrows = stick, X = A, Z = B, C = X, V = Y, Enter = Start,
 //! A / S = L / R, D = Z, IJKL = C-stick, or any connected gamepad. F1 toggles the overlay,
-//! F2 opens the controls screen, P the settings menu (volume, window mode, gamma, VSync).
+//! P opens settings and F2 goes directly to controls.
 
 mod gxrender;
 mod input;
 mod launch;
+mod observer;
+mod panels;
 mod settings;
+mod texture_pack;
+mod ui;
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
-use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use gc_runtime::gx::FrameShared;
-use gc_runtime::{audio::AudioShared, diag, hw, pad, CALLS, FN_ENTRIES, LAST_FN, UNKNOWN_TARGETS};
-use std::sync::atomic::Ordering::Relaxed;
+use gc_runtime::{
+    CALLS, FN_ENTRIES, LAST_FN, UNKNOWN_TARGETS, audio::AudioShared, diag, disc::Disc, hw, pad,
+};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use ui::GameState;
+
+/// Keep draining the emulated PCM output while the host's settings music takes over.
+pub(crate) static MUTE_GUEST_AUDIO: AtomicBool = AtomicBool::new(false);
 
 #[derive(Resource)]
 struct GameLink {
     frames: Arc<FrameShared>,
-    #[allow(dead_code)]
     pad: Arc<pad::PadShared>,
     shown: u64,
     draws: u32,
@@ -37,8 +46,13 @@ struct GameLink {
 #[derive(Component)]
 struct StatusText;
 
+struct Guest {
+    disc: Option<Disc>,
+    audio_stream: Option<cpal::Stream>,
+}
+
 #[derive(Resource)]
-struct PendingLink(Option<(Arc<FrameShared>, Arc<pad::PadShared>)>);
+struct GameStarted(f32);
 
 fn main() {
     let disc = match launch::disc() {
@@ -49,17 +63,18 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut cpu = ac_recomp::boot_with_disc(disc);
-    let m = gc_runtime::machine();
-    let (frames, pad, audio) = (m.frames.clone(), m.pad.clone(), m.audio.clone());
-    std::thread::Builder::new()
-        .name("ac-cpu".into())
-        .stack_size(256 << 20)
-        .spawn(move || ac_recomp::run(&mut cpu))
-        .expect("spawn cpu thread");
-    start_audio(audio);
+    let mut settings = settings::Settings::load();
+    if std::env::var_os("AC_SPLIT_PREVIEW").is_some_and(|value| value == "1")
+        && settings.screen_layout == panels::ScreenLayout::Single
+    {
+        settings.screen_layout = panels::ScreenLayout::Automatic;
+        if settings.players[1] == settings::PlayerDevice::None {
+            settings.players[1] = settings::PlayerDevice::Keyboard;
+        }
+    }
+    let texture_pack = texture_pack::TexturePack::discover().map(Arc::new);
+    let controls = settings.controls.clone();
 
-    let settings = settings::Settings::load();
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::BLACK))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -70,116 +85,227 @@ fn main() {
             }),
             ..default()
         }));
-    app.add_plugins(gxrender::GxRenderPlugin)
-        .insert_resource(gxrender::GxLink(frames.clone()))
-        .insert_resource(PendingLink(Some((frames, pad.clone()))))
-        .insert_resource(input::Input::new(pad.clone()))
-        .insert_resource(settings)
-        .init_resource::<settings::MenuState>()
-        .add_systems(Startup, (setup, input::setup_menu, settings::setup, settings::setup_fps))
-        .add_systems(Update, (show_frame, input::read_input, input::menu, settings::menu, fps_counter, update_status, toggle_overlay, probe_exit, timed_screenshots))
-        .run();
+    observer::register(&mut app);
+    app.add_plugins((
+        gxrender::GxRenderPlugin(texture_pack.clone()),
+        ui::SettingsMenuPlugin,
+    ))
+    .insert_non_send(Guest {
+        disc: Some(disc),
+        audio_stream: None,
+    })
+    .insert_resource(TexturePackEnabled(texture_pack.is_some()))
+    .insert_resource(input::Input::new(
+        Arc::new(pad::PadShared::default()),
+        controls,
+    ))
+    .insert_resource(settings)
+    .insert_resource(ui::SettingsFile(settings::settings_path()))
+    .add_systems(
+        First,
+        settings::pace_presentation.before(bevy::time::TimeSystems),
+    )
+    .add_systems(Startup, (setup, settings::setup_fps))
+    .add_systems(OnEnter(GameState::InGame), start_guest)
+    .add_systems(Update, apply_runtime_options)
+    .add_systems(Update, (input::sync_gamepads, input::read_input).chain())
+    .add_systems(
+        Update,
+        (
+            show_frame,
+            fps_counter,
+            update_status,
+            probe_exit,
+            timed_screenshots,
+        )
+            .run_if(resource_exists::<GameStarted>),
+    )
+    .add_systems(
+        Update,
+        toggle_overlay.after(input::read_input).run_if(ui::active),
+    );
+    if automated_launch() {
+        app.insert_state(GameState::InGame);
+    }
+    app.run();
+}
+
+/// Preserve timed diagnostics and scripted runs that previously started the guest directly.
+fn automated_launch() -> bool {
+    std::env::var_os("AC_PROBE").is_some_and(|value| value != "0")
+        || [
+            "AC_PROBE_SECS",
+            "AC_SCREENSHOTS",
+            "AC_PAD_SCRIPT",
+            "AC_FAKE_PAD",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+#[derive(Resource)]
+struct TexturePackEnabled(bool);
+
+fn start_guest(
+    mut commands: Commands,
+    mut guest: NonSendMut<Guest>,
+    settings: Res<settings::Settings>,
+    mut input: ResMut<input::Input>,
+    textures: Res<TexturePackEnabled>,
+    time: Res<Time<Real>>,
+) {
+    // Returning from settings enters InGame again. Only the first entry owns the disc.
+    let Some(disc) = guest.disc.take() else {
+        return;
+    };
+    gc_runtime::fast_text::set_always_fast_text(settings.always_fast_text);
+    let mut cpu = ac_recomp::boot_with_disc(disc);
+    let machine = gc_runtime::machine();
+    let frames = machine.frames.clone();
+    let pad = machine.pad.clone();
+    frames.set_split_screen(settings.screen_layout != panels::ScreenLayout::Single);
+    if textures.0 {
+        frames.enable_texture_replacements();
+    }
+    input.attach_pad(pad.clone());
+    settings::VOLUME.store(settings.volume.to_bits(), Relaxed);
+    guest.audio_stream = start_audio(machine.audio.clone());
+    commands.insert_resource(gxrender::GxLink(frames.clone()));
+    commands.insert_resource(GameLink {
+        frames,
+        pad,
+        shown: 0,
+        draws: 0,
+        tris: 0,
+        batches: 0,
+    });
+    commands.insert_resource(GameStarted(time.elapsed_secs()));
+    std::thread::Builder::new()
+        .name("ac-cpu".into())
+        .stack_size(256 << 20)
+        .spawn(move || ac_recomp::run(&mut cpu))
+        .expect("spawn cpu thread");
+}
+
+/// Apply menu-controlled guest behavior immediately and before the first game frame.
+fn apply_runtime_options(settings: Res<settings::Settings>) {
+    if settings.is_changed() {
+        gc_runtime::fast_text::set_always_fast_text(settings.always_fast_text);
+    }
 }
 
 /// `AC_SCREENSHOTS=10,30,60`: save `ac_shot_<secs>.png` at those app times (lets automated
 /// probe runs check what is actually on screen).
-fn timed_screenshots(time: Res<Time>, mut commands: Commands, mut next: Local<usize>) {
+fn timed_screenshots(
+    time: Res<Time<Real>>,
+    started: Res<GameStarted>,
+    mut commands: Commands,
+    mut next: Local<usize>,
+) {
     static AT: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
     let at = AT.get_or_init(|| {
         std::env::var("AC_SCREENSHOTS")
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_default()
     });
-    while *next < at.len() && time.elapsed_secs() >= at[*next] {
+    while *next < at.len() && time.elapsed_secs() - started.0 >= at[*next] {
         let path = format!("ac_shot_{:03}.png", at[*next] as u32);
-        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(path));
         *next += 1;
     }
 }
 
 /// `AC_PROBE_SECS=n`: probe run — write the pacing summary to ac_probe.txt and exit.
-fn probe_exit(time: Res<Time>, mut exit: MessageWriter<AppExit>) {
+fn probe_exit(time: Res<Time<Real>>, started: Res<GameStarted>, mut exit: MessageWriter<AppExit>) {
     static LIMIT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         let s = std::env::var("AC_PROBE_SECS").ok()?.parse().ok()?;
         gc_runtime::probe::start(gc_runtime::machine());
         Some(s)
     });
-    if limit.is_some_and(|l| time.elapsed_secs() > l) {
+    if limit.is_some_and(|l| time.elapsed_secs() - started.0 > l) {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open("ac_probe.txt") {
-            let _ = writeln!(f, "=== summary ===
-{}", gc_runtime::probe::report());
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open("ac_probe.txt")
+        {
+            let _ = writeln!(
+                f,
+                "=== summary ===
+{}",
+                gc_runtime::probe::report()
+            );
         }
         exit.write(AppExit::Success);
     }
 }
 
 /// Play the AI output through the default device (resampled to its rate).
-fn start_audio(src: Arc<AudioShared>) {
+fn start_audio(src: Arc<AudioShared>) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    let result = (|| -> Result<(), String> {
+    use gc_runtime::audio::OutputMixer;
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    let result = (|| -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
-        let dev = host.default_output_device().ok_or("no audio output device")?;
+        let dev = host
+            .default_output_device()
+            .ok_or("no audio output device")?;
         let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
-        let channels = cfg.channels() as usize;
-        let out_rate = cfg.sample_rate() as f64;
+        let channels =
+            NonZeroUsize::new(usize::from(cfg.channels())).ok_or("zero audio channels")?;
+        let rate = NonZeroU32::new(cfg.sample_rate()).ok_or("zero audio sample rate")?;
+        let mut mixer = OutputMixer::new(channels, rate);
         let config: cpal::StreamConfig = cfg.into();
-        let mut pos = 0f64;
-        let mut cur = [0i16; 2];
-        let mut next = [0i16; 2];
-        let mut buf = Vec::new();
         let stream = dev
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    // Source/device rate ratio, trimmed to keep the jitter buffer near its target.
-                    let step = src.rate() as f64 / out_rate * src.rate_trim();
-                    for frame in data.chunks_mut(channels) {
-                        pos += step;
-                        while pos >= 1.0 {
-                            pos -= 1.0;
-                            cur = next;
-                            buf.clear();
-                            src.pop(1, &mut buf);
-                            next = buf[0];
-                        }
-                        let t = pos as f32;
-                        let vol = f32::from_bits(settings::VOLUME.load(Relaxed));
-                        // AI DMA frames are (right, left), as the AX ucode writes them.
-                        let r = (cur[0] as f32 * (1.0 - t) + next[0] as f32 * t) / 32768.0 * vol;
-                        let l = (cur[1] as f32 * (1.0 - t) + next[1] as f32 * t) / 32768.0 * vol;
-                        for (i, s) in frame.iter_mut().enumerate() {
-                            *s = if i % 2 == 0 { l } else { r };
-                        }
-                    }
+                    let volume = if MUTE_GUEST_AUDIO.load(Relaxed) {
+                        0.0
+                    } else {
+                        f32::from_bits(settings::VOLUME.load(Relaxed))
+                    };
+                    mixer.write(&src, data, volume);
                 },
                 |e| eprintln!("[ac] audio stream error: {e}"),
                 None,
             )
             .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        std::mem::forget(stream); // keep playing for the life of the process
-        Ok(())
+        Ok(stream)
     })();
-    if let Err(e) = result {
-        diag::log(format!("audio output unavailable: {e}"));
+    match result {
+        Ok(stream) => Some(stream),
+        Err(e) => {
+            diag::log(format!("audio output unavailable: {e}"));
+            None
+        }
     }
 }
 
-fn setup(mut commands: Commands, mut pending: ResMut<PendingLink>) {
+fn setup(mut commands: Commands) {
     commands.spawn((Camera3d::default(), Tonemapping::AcesFitted));
     commands.spawn((
         Text::new(""),
-        TextFont { font_size: FontSize::Px(14.0), ..default() },
+        TextFont {
+            font_size: FontSize::Px(14.0),
+            ..default()
+        },
         TextColor(Color::srgb(0.9, 1.0, 0.6)),
-        Node { position_type: PositionType::Absolute, top: px(8), left: px(8), ..default() },
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(8),
+            left: px(8),
+            ..default()
+        },
         // Debug overlay: hidden unless F1 is pressed.
         Visibility::Hidden,
         StatusText,
     ));
-    let (frames, pad) = pending.0.take().expect("game link");
-    commands.insert_resource(GameLink { frames, pad, shown: 0, draws: 0, tris: 0, batches: 0 });
 }
 
 /// Track the newest guest frame for the status overlay and the probe (the drawing itself
@@ -240,7 +366,10 @@ fn update_status(link: Res<GameLink>, mut q: Query<(&mut Text, &Visibility), Wit
     }
 }
 
-fn toggle_overlay(keys: Res<ButtonInput<KeyCode>>, mut q: Query<&mut Visibility, With<StatusText>>) {
+fn toggle_overlay(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut q: Query<&mut Visibility, With<StatusText>>,
+) {
     if keys.just_pressed(KeyCode::F1) {
         for mut v in &mut q {
             v.toggle_visible_hidden();

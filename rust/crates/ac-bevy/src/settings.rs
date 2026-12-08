@@ -1,25 +1,17 @@
-//! Player settings and the P menu: volume, window mode, gamma, VSync, internal resolution
-//! (anti-aliasing), the FPS counter and "Unlock all".
-//!
-//! Saved as JSON next to the controls (`%APPDATA%\AnimalCrossingRustPort\settings.json`, or the
-//! `AC_SETTINGS` path), so each player keeps their own. Every change applies and saves
-//! immediately.
-//!
-//! The game runs at the console's steady 59.94 frames per second: its logic, physics and
-//! animation are frame-locked to the video interrupt, as on the GameCube, and each finished frame
-//! is shown at the next retrace. VSync only decides whether the window waits for the monitor.
-
+use crate::panels::ScreenLayout;
 use bevy::prelude::*;
 use bevy::render::extract_resource::ExtractResource;
-use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, VideoModeSelection, WindowMode};
+use bevy::window::{
+    Monitor, MonitorSelection, PresentMode, PrimaryMonitor, PrimaryWindow, VideoModeSelection,
+    WindowMode,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Output volume as f32 bits (read by the audio callback).
 pub static VOLUME: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
-/// The P menu is open (game input is held neutral).
-pub static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+pub const VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub enum WindowKind {
@@ -36,9 +28,9 @@ pub enum Framing {
     Wide,
 }
 
-const CAMERA_ZOOM: &[u32] = &[75, 85, 100];
+pub(crate) const CAMERA_ZOOM: &[u32] = &[75, 85, 100];
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlayerDevice {
     None,
     Auto,
@@ -60,9 +52,15 @@ impl From<PlayerDevice> for gc_runtime::pad::InputDevice {
     }
 }
 
-const WINDOW_SIZES: &[(u32, u32)] = &[
-    (960, 720), (1080, 1080), (1280, 720), (1280, 960), (1920, 1080),
-    (2560, 1440), (3440, 1440), (3840, 2160),
+pub(crate) const WINDOW_SIZES: &[(u32, u32)] = &[
+    (960, 720),
+    (1080, 1080),
+    (1280, 720),
+    (1280, 960),
+    (1920, 1080),
+    (2560, 1440),
+    (3440, 1440),
+    (3840, 2160),
 ];
 
 #[derive(Serialize, Deserialize, Clone, Resource, ExtractResource, Debug)]
@@ -74,6 +72,12 @@ pub struct Settings {
     pub volume: f32,
     pub window: WindowKind,
     pub window_size: (u32, u32),
+    /// Select a window size from the active monitor's dimensions at startup.
+    pub automatic_window_size: bool,
+    /// Keep the original game text speed unless explicitly enabled.
+    pub always_fast_text: bool,
+    /// Use adjacent-acre residency where the runtime supports it.
+    pub borderless_acres: bool,
     pub framing: Framing,
     /// Percentage of normal perspective magnification. Orthographic UI is unaffected.
     pub camera_zoom: u32,
@@ -89,11 +93,46 @@ pub struct Settings {
     pub show_fps: bool,
     /// Device ownership by PAD port; slot 0 keeps legacy combined input by default.
     pub players: [PlayerDevice; 4],
+    pub(crate) screen_layout: ScreenLayout,
+    pub controls: crate::input::Controls,
+    pub ui_scale: u32,
+    pub high_contrast: bool,
+    pub reduce_motion: bool,
+    pub keyboard_only: bool,
+    pub presentation_limit: Option<u32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { version: 5, volume: 1.0, window: WindowKind::Windowed, window_size: (1280, 960), framing: Framing::Fit, camera_zoom: 100, smooth_acres: true, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true, players: [PlayerDevice::Auto, PlayerDevice::None, PlayerDevice::None, PlayerDevice::None] }
+        Settings {
+            version: VERSION,
+            volume: 1.0,
+            window: WindowKind::Windowed,
+            window_size: (1280, 960),
+            automatic_window_size: false,
+            always_fast_text: false,
+            borderless_acres: false,
+            framing: Framing::Fit,
+            camera_zoom: 100,
+            smooth_acres: true,
+            gamma: 1.0,
+            vsync: true,
+            internal_res: 4,
+            show_fps: true,
+            players: [
+                PlayerDevice::Auto,
+                PlayerDevice::None,
+                PlayerDevice::None,
+                PlayerDevice::None,
+            ],
+            screen_layout: ScreenLayout::Single,
+            controls: Default::default(),
+            ui_scale: 100,
+            high_contrast: false,
+            reduce_motion: false,
+            keyboard_only: false,
+            presentation_limit: None,
+        }
     }
 }
 
@@ -107,35 +146,177 @@ pub fn settings_path() -> PathBuf {
 #[cfg(test)]
 mod player_tests {
     use super::*;
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(case: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ac-settings-{case}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn assignments_persist_and_legacy_defaults_to_slot_zero() {
         let file = std::env::temp_dir().join(format!("ac-players-{}.json", std::process::id()));
         let mut settings = Settings::default();
-        settings.players = [PlayerDevice::Keyboard, PlayerDevice::Gamepad(0), PlayerDevice::Network, PlayerDevice::None];
-        settings.save_to(&file);
+        settings.players = [
+            PlayerDevice::Keyboard,
+            PlayerDevice::Gamepad(0),
+            PlayerDevice::Network,
+            PlayerDevice::None,
+        ];
+        settings.screen_layout = ScreenLayout::Rows;
+        settings.save_to(&file).unwrap();
         assert_eq!(Settings::load_from(&file).players, settings.players);
+        assert_eq!(Settings::load_from(&file).screen_layout, ScreenLayout::Rows);
         settings.players[2] = PlayerDevice::Gamepad(0);
-        settings.save_to(&file);
+        settings.save_to(&file).unwrap();
         assert_eq!(Settings::load_from(&file).players[2], PlayerDevice::None);
         std::fs::write(&file, "{}").unwrap();
-        assert_eq!(Settings::load_from(&file).players, Settings::default().players);
+        assert_eq!(
+            Settings::load_from(&file).players,
+            Settings::default().players
+        );
+        assert_eq!(
+            Settings::load_from(&file).screen_layout,
+            ScreenLayout::Single
+        );
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn migrates_v6_and_preserves_legacy_bindings_in_v7() {
+        let directory = TestDirectory::new("migrate");
+        let file = directory.0.join("settings.json");
+        let legacy = directory.0.join("controls.json");
+        std::fs::write(
+            &file,
+            r#"{"version":6,"gamma":1.25,"window_size":[1920,1080],"screen_layout":"Rows"}"#,
+        )
+        .unwrap();
+        let legacy_text = r#"{"version":2,"deadzone":0.20,"bindings":{"A":[],"B":["Key:KeyX"]},"observer_bindings":{"Start":["Key:KeyG"]}}"#;
+        std::fs::write(&legacy, legacy_text).unwrap();
+
+        let settings = Settings::load_with_legacy(&file, &legacy);
+        assert_eq!(settings.version, VERSION);
+        assert_eq!(settings.gamma, 1.25);
+        assert_eq!(settings.window_size, (1920, 1080));
+        assert_eq!(settings.screen_layout, ScreenLayout::Rows);
+        assert_eq!(settings.controls.deadzone, 0.20);
+        assert!(settings.controls.bindings["A"].is_empty());
+        assert_eq!(settings.controls.bindings["B"], ["Key:KeyX"]);
+        assert_eq!(settings.controls.observer_bindings["Start"], ["Key:KeyG"]);
+        assert!(settings.controls.bindings.contains_key("C-Stick Up"));
+
+        settings.save_to(&file).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(written["version"].as_u64(), Some(u64::from(VERSION)));
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_text);
+        std::fs::write(
+            &legacy,
+            r#"{"bindings":{"A":["Key:KeyV"]},"observer_bindings":{"Start":[]}}"#,
+        )
+        .unwrap();
+
+        let settings = Settings::load_with_legacy(&file, &legacy);
+        assert!(settings.controls.bindings["A"].is_empty());
+        assert_eq!(settings.controls.bindings["B"], ["Key:KeyX"]);
+        assert_eq!(settings.controls.observer_bindings["Start"], ["Key:KeyG"]);
+    }
+
+    #[test]
+    fn save_keeps_unknown_versions_and_invalid_json_intact() {
+        let directory = TestDirectory::new("save-guard");
+        let file = directory.0.join("settings.json");
+        let future = format!(
+            r#"{{"version":{},"volume":0.2,"future_option":true}}"#,
+            VERSION + 1
+        );
+        for original in [future.as_str(), "not json"] {
+            std::fs::write(&file, original).unwrap();
+            let error = Settings::default().save_to(&file).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn automatic_window_size_preserves_aspect_and_stays_inside_monitor() {
+        let wide = automatic_window_size((1920, 1080));
+        assert!(wide.0 <= 1920 && wide.1 <= 1080);
+        assert!(wide.0 >= 640 && wide.1 >= 480);
+        assert!(wide.0 % 8 == 0 && wide.1 % 8 == 0);
+        assert!((wide.0 as f32 / wide.1 as f32 - 16.0 / 9.0).abs() < 0.02);
+        assert_eq!(
+            automatic_window_size((0, 1080)),
+            Settings::default().window_size
+        );
+    }
+
+    #[test]
+    fn extended_frame_limits_are_validated_and_persisted() {
+        for fps in [30, 60, 120, 144, 240, 960] {
+            let settings = Settings {
+                presentation_limit: Some(fps),
+                ..default()
+            }
+            .sanitized();
+            assert_eq!(settings.presentation_limit, Some(fps));
+        }
+        let invalid = Settings {
+            presentation_limit: Some(1000),
+            ..default()
+        }
+        .sanitized();
+        assert_eq!(invalid.presentation_limit, None);
+        assert!(!Settings::default().automatic_window_size);
+        assert!(!Settings::default().always_fast_text);
     }
 }
 
 impl Settings {
     pub fn load() -> Settings {
-        Self::load_from(&settings_path())
+        let path = settings_path();
+        Self::load_with_legacy(&path, &crate::input::config_path())
     }
+    #[cfg(test)]
     fn load_from(path: &Path) -> Settings {
-        let s: Settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        s.sanitized()
+        Self::load_with_legacy(path, &path.with_extension("legacy.json"))
     }
+
+    pub(crate) fn load_with_legacy(path: &Path, legacy: &Path) -> Settings {
+        let json = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        let embedded = json
+            .as_ref()
+            .is_some_and(|root| root.get("controls").is_some());
+        let mut settings = json
+            .and_then(|root| serde_json::from_value::<Self>(root).ok())
+            .unwrap_or_default();
+        if !embedded && settings.version <= VERSION {
+            settings.controls = crate::input::Controls::load_legacy(legacy);
+        }
+        settings.sanitized()
+    }
+
     fn sanitized(mut self) -> Settings {
-        self.version = 5;
+        self.version = self.version.max(VERSION);
+        self.controls.normalize();
+        self.ui_scale = self.ui_scale.clamp(80, 150);
+        self.presentation_limit = self
+            .presentation_limit
+            .filter(|fps| [30, 60, 120, 144, 240, 960].contains(fps));
         if !WINDOW_SIZES.contains(&self.window_size) {
             self.window_size = Settings::default().window_size;
         }
@@ -154,174 +335,116 @@ impl Settings {
         }
         self
     }
-    pub fn save(&self) {
-        self.save_to(&settings_path());
-    }
-    fn save_to(&self, p: &Path) {
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+    pub(crate) fn save_to(&self, p: &Path) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        match std::fs::read_to_string(p) {
+            Ok(text) => {
+                let saved: Settings = serde_json::from_str(&text)?;
+                if saved.version > VERSION {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "versión de ajustes más reciente",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        if let Ok(t) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(p, t);
-        }
+        crate::input::save_json(p, self)
     }
-    fn window_mode(&self) -> WindowMode {
+    pub(crate) fn window_mode(&self) -> WindowMode {
         match self.window {
             WindowKind::Windowed => WindowMode::Windowed,
             WindowKind::Borderless => WindowMode::BorderlessFullscreen(MonitorSelection::Current),
-            WindowKind::Fullscreen => WindowMode::Fullscreen(MonitorSelection::Current, VideoModeSelection::Current),
+            WindowKind::Fullscreen => {
+                WindowMode::Fullscreen(MonitorSelection::Current, VideoModeSelection::Current)
+            }
         }
     }
-    fn present_mode(&self) -> PresentMode {
-        if self.vsync { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync }
+    pub(crate) fn present_mode(&self) -> PresentMode {
+        if self.vsync {
+            PresentMode::AutoVsync
+        } else {
+            PresentMode::AutoNoVsync
+        }
     }
 }
 
-#[derive(Component)]
-pub struct SettingsText;
-
-#[derive(Resource, Default)]
-pub struct MenuState {
-    open: bool,
-    selected: usize,
-}
-
-const ITEMS: usize = 11;
-
-pub fn setup(mut commands: Commands, settings: Res<Settings>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
-    commands.spawn((
-        Text::new(""),
-        TextFont { font_size: FontSize::Px(18.0), ..default() },
-        TextColor(Color::WHITE),
-        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.85)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: Val::Percent(8.0),
-            left: Val::Percent(8.0),
-            padding: UiRect::all(Val::Px(16.0)),
-            ..default()
-        },
-        Visibility::Hidden,
-        SettingsText,
-    ));
-    VOLUME.store(settings.volume.to_bits(), Relaxed);
-    if let Ok(mut w) = windows.single_mut() {
-        w.mode = settings.window_mode();
-        w.present_mode = settings.present_mode();
-    }
-}
-
-/// P: open/close (Esc also closes). Up/Down select, Left/Right change, Enter on "Reset" restores
-/// the defaults. F11 / Alt+Enter toggle borderless fullscreen at any time.
-pub fn menu(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut settings: ResMut<Settings>,
-    mut state: ResMut<MenuState>,
-    mut text: Query<(&mut Text, &mut Visibility), With<SettingsText>>,
+/// Apply host preferences through the existing output systems.
+pub(crate) fn apply_output(
+    settings: Res<Settings>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    monitors: Query<&Monitor, With<PrimaryMonitor>>,
 ) {
-    let mut changed = false;
-    let original_size = settings.window_size;
-    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
-    if keys.just_pressed(KeyCode::F11) || (alt && keys.just_pressed(KeyCode::Enter)) {
-        settings.window = if settings.window == WindowKind::Windowed { WindowKind::Borderless } else { WindowKind::Windowed };
-        changed = true;
+    if !settings.is_changed() {
+        return;
     }
-    if keys.just_pressed(KeyCode::KeyP) || (state.open && keys.just_pressed(KeyCode::Escape)) {
-        state.open = !state.open;
-    }
-    MENU_OPEN.store(state.open, Relaxed);
-    if let Ok((mut t, mut vis)) = text.single_mut() {
-        *vis = if state.open { Visibility::Visible } else { Visibility::Hidden };
-        if state.open {
-            if keys.just_pressed(KeyCode::ArrowDown) {
-                state.selected = (state.selected + 1) % ITEMS;
-            }
-            if keys.just_pressed(KeyCode::ArrowUp) {
-                state.selected = (state.selected + ITEMS - 1) % ITEMS;
-            }
-            let dir = keys.just_pressed(KeyCode::ArrowRight) as i32 - keys.just_pressed(KeyCode::ArrowLeft) as i32;
-            let enter = keys.just_pressed(KeyCode::Enter) && !alt;
-            if (dir != 0 && state.selected != ITEMS - 1) || (state.selected == ITEMS - 1 && enter) {
-                let s = &mut *settings;
-                match state.selected {
-                    0 => s.volume = ((s.volume + 0.05 * dir as f32) * 20.0).round() / 20.0,
-                    1 => {
-                        let order = [WindowKind::Windowed, WindowKind::Borderless, WindowKind::Fullscreen];
-                        let i = order.iter().position(|k| *k == s.window).unwrap_or(0) as i32;
-                        s.window = order[(i + dir).rem_euclid(3) as usize];
-                    }
-                    2 => s.gamma = ((s.gamma + 0.05 * dir as f32) * 20.0).round() / 20.0,
-                    3 => s.vsync = !s.vsync,
-                    4 => s.internal_res = (s.internal_res as i32 + dir).clamp(1, 6) as u32,
-                    5 => {
-                        let i = WINDOW_SIZES.iter().position(|size| *size == s.window_size).unwrap_or(0) as i32;
-                        s.window_size = WINDOW_SIZES[(i + dir).rem_euclid(WINDOW_SIZES.len() as i32) as usize];
-                    }
-                    6 => {
-                        let order = [Framing::Fit, Framing::Fill, Framing::Wide];
-                        let i = order.iter().position(|mode| *mode == s.framing).unwrap_or(0) as i32;
-                        s.framing = order[(i + dir).rem_euclid(order.len() as i32) as usize];
-                    }
-                    7 => {
-                        let i = CAMERA_ZOOM.iter().position(|zoom| *zoom == s.camera_zoom).unwrap_or(2) as i32;
-                        s.camera_zoom = CAMERA_ZOOM[(i + dir).clamp(0, CAMERA_ZOOM.len() as i32 - 1) as usize];
-                    }
-                    8 => s.smooth_acres = !s.smooth_acres,
-                    9 => s.show_fps = !s.show_fps,
-                    _ => *s = Settings::default(),
+    VOLUME.store(settings.volume.to_bits(), Relaxed);
+    if let Ok(mut window) = windows.single_mut() {
+        let mode = settings.window_mode();
+        let mode_changed = window.mode != mode;
+        if mode_changed {
+            window.mode = mode;
+        }
+        if mode == WindowMode::Windowed && (mode_changed || settings.is_changed()) {
+            let requested_size = if settings.automatic_window_size {
+                monitors.single().ok().map(|monitor| {
+                    let size = monitor.physical_size();
+                    automatic_window_size((size.x, size.y))
+                })
+            } else {
+                Some(settings.window_size)
+            };
+            if let Some((width, height)) = requested_size {
+                if (
+                    window.resolution.physical_width(),
+                    window.resolution.physical_height(),
+                ) != (width, height)
+                {
+                    window.resolution.set_physical_resolution(width, height);
                 }
-                *s = s.clone().sanitized();
-                changed = true;
-            }
-            let rows = [
-                format!("Volume        < {:>3.0}% >", settings.volume * 100.0),
-                format!("Window        < {:?} >", settings.window),
-                format!("Gamma         < {:.2} >", settings.gamma),
-                format!("VSync         < {} >", if settings.vsync { "On" } else { "Off" }),
-                format!(
-                    "Internal resolution < {}x (up to {}x{}) >",
-                    settings.internal_res, 640 * settings.internal_res, 528 * settings.internal_res
-                ),
-                format!("Window size   < {} × {} >", settings.window_size.0, settings.window_size.1),
-                format!("Framing       < {} >", match settings.framing {
-                    Framing::Fit => "Fit 4:3",
-                    Framing::Fill => "Fill (crops edges)",
-                    Framing::Wide => "Wide FOV (experimental)",
-                }),
-                format!("Camera zoom   < {}% >", settings.camera_zoom),
-                format!("Smooth acres  < {} >", if settings.smooth_acres { "On" } else { "Off" }),
-                format!("FPS counter   < {} >", if settings.show_fps { "On" } else { "Off" }),
-                "Reset to defaults  [Enter]".to_string(),
-            ];
-            let mut s = String::from("SETTINGS\nUp/Down select | Left/Right change | P / Esc close\n\n");
-            for (i, r) in rows.iter().enumerate() {
-                s += if i == state.selected { "> " } else { "  " };
-                s += r;
-                s += "\n";
-            }
-            t.0 = s;
-        }
-    }
-    if changed {
-        settings.save();
-        VOLUME.store(settings.volume.to_bits(), Relaxed);
-        if let Ok(mut w) = windows.single_mut() {
-            let mode = settings.window_mode();
-            let returned_to_window = w.mode != mode && mode == WindowMode::Windowed;
-            if w.mode != mode {
-                w.mode = mode;
-            }
-            if mode == WindowMode::Windowed && (returned_to_window || settings.window_size != original_size) {
-                let (width, height) = settings.window_size;
-                w.resolution.set_physical_resolution(width, height);
-            }
-            let pm = settings.present_mode();
-            if w.present_mode != pm {
-                w.present_mode = pm;
             }
         }
+        let present_mode = settings.present_mode();
+        if window.present_mode != present_mode {
+            window.present_mode = present_mode;
+        }
     }
+}
+
+/// Choose a centered-window size with the same algorithmic intent as Nookery's
+/// `automatic_window_dimensions`: preserve the monitor aspect and occupy 90% of it.
+/// Rounding down to multiples of eight keeps common renderer dimensions aligned.
+pub(crate) fn automatic_window_size(monitor: (u32, u32)) -> (u32, u32) {
+    const FILL: f64 = 0.90;
+    const ALIGN: u32 = 8;
+    if monitor.0 == 0 || monitor.1 == 0 {
+        return Settings::default().window_size;
+    }
+    let aspect = f64::from(monitor.0) / f64::from(monitor.1);
+    let max_w = f64::from(monitor.0) * FILL;
+    let max_h = f64::from(monitor.1) * FILL;
+    let (w, h) = if max_w / aspect <= max_h {
+        (max_w, max_w / aspect)
+    } else {
+        (max_h * aspect, max_h)
+    };
+    let align = |value: f64, min: u32| ((value as u32 / ALIGN) * ALIGN).max(min);
+    (align(w, 640), align(h, 480))
+}
+
+/// Cap the host update/presentation loop without changing the guest's VI clock.
+/// Sleep before the next update rather than delaying an already prepared frame.
+pub(crate) fn pace_presentation(
+    settings: Res<Settings>,
+    mut previous_frame: Local<Option<std::time::Instant>>,
+) {
+    use std::time::{Duration, Instant};
+    if let (Some(fps), Some(previous)) = (settings.presentation_limit, *previous_frame) {
+        let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        std::thread::sleep(interval.saturating_sub(previous.elapsed()));
+    }
+    *previous_frame = Some(Instant::now());
 }
 
 #[derive(Component)]
@@ -330,7 +453,10 @@ pub struct FpsText;
 pub fn setup_fps(mut commands: Commands) {
     commands.spawn((
         Text::new(""),
-        TextFont { font_size: FontSize::Px(16.0), ..default() },
+        TextFont {
+            font_size: FontSize::Px(16.0),
+            ..default()
+        },
         TextColor(Color::srgb(1.0, 1.0, 0.4)),
         BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
         Node {
@@ -354,9 +480,20 @@ pub struct FpsWindow {
     text: String,
 }
 
-pub fn update_fps(game_frames: u64, settings: &Settings, w: &mut FpsWindow, q: &mut Query<(&mut Text, &mut Visibility), With<FpsText>>) {
-    let Ok((mut t, mut vis)) = q.single_mut() else { return };
-    *vis = if settings.show_fps { Visibility::Visible } else { Visibility::Hidden };
+pub fn update_fps(
+    game_frames: u64,
+    settings: &Settings,
+    w: &mut FpsWindow,
+    q: &mut Query<(&mut Text, &mut Visibility), With<FpsText>>,
+) {
+    let Ok((mut t, mut vis)) = q.single_mut() else {
+        return;
+    };
+    *vis = if settings.show_fps {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
     let now = std::time::Instant::now();
     let start = *w.start.get_or_insert_with(|| {
         w.game0 = game_frames;

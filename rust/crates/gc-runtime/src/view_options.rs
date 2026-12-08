@@ -98,7 +98,9 @@ pub fn call(c: &mut Ctx, addr: u32) -> Option<bool> {
         0x8180_49CC => {
             let x = f32::from_bits(options as u32);
             let y = f32::from_bits((options >> 32) as u32 & 0x7fff_ffff);
-            Some(projection_expands_visibility(x, y) && retain_neighbor_acre_actor(c))
+            let retained = projection_expands_visibility(x, y) && retain_neighbor_acre_actor(c);
+            crate::acre_trace::log_actor_delete_check(c, retained);
+            Some(retained)
         }
         0x8183_6C74 => {
             update_preload(c, smooth);

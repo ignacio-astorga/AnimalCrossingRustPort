@@ -174,6 +174,9 @@ fn boot_console(disc: Option<Disc>) -> Ctx {
     hle.extend(gc_runtime::view_options::HOOKS.iter().filter_map(|&(addr, name)| {
         (function_name(addr) == Some(name)).then_some(addr)
     }));
+    hle.extend(gc_runtime::fast_text::HOOKS.iter().filter_map(|&(addr, name)| {
+        (function_name(addr) == Some(name)).then_some(addr)
+    }));
     hle.extend(gc_runtime::acre_trace::HOOKS.iter().filter_map(|&(addr, name)| {
         (function_name(addr) == Some(name)).then_some(addr)
     }));

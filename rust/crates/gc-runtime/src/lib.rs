@@ -16,6 +16,7 @@ pub mod acre_trace;
 pub mod diag;
 pub mod disc;
 pub mod dsp;
+pub mod fast_text;
 pub mod gx;
 pub mod hle;
 pub mod hw;
