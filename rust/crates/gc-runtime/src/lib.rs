@@ -11,6 +11,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod audio;
+pub mod acre_trace;
 
 pub mod diag;
 pub mod disc;

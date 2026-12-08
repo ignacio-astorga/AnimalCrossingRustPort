@@ -74,11 +74,11 @@ fn main() {
         let t = start.elapsed().as_secs_f32();
         // Navigate: hold Start / A briefly every other second after the boot screens.
         if t > 20.0 && std::env::var_os("AC_NO_INPUT").is_none() {
-            let mut ports = m.pad.ports.lock().unwrap();
-            ports[0] = pad::PadStatus { connected: true, ..Default::default() };
+            let mut status = pad::PadStatus { connected: true, ..Default::default() };
             if tick % 2 == 0 {
-                ports[0].button = if tick % 4 == 0 { pad::BUTTON_START } else { pad::BUTTON_A };
+                status.button = if tick % 4 == 0 { pad::BUTTON_START } else { pad::BUTTON_A };
             }
+            m.pad.set_local(0, status);
         }
         let frames = m.frames.count();
         if frames != last_frames {

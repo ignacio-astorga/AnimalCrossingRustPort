@@ -168,7 +168,7 @@ fn start_audio(src: Arc<AudioShared>) {
 }
 
 fn setup(mut commands: Commands, mut pending: ResMut<PendingLink>) {
-    commands.spawn((Camera3d::default(), Tonemapping::None));
+    commands.spawn((Camera3d::default(), Tonemapping::AcesFitted));
     commands.spawn((
         Text::new(""),
         TextFont { font_size: FontSize::Px(14.0), ..default() },

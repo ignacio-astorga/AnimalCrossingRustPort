@@ -45,7 +45,102 @@ impl PadStatus {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputDevice {
+    #[default]
+    None,
+    /// Compatibility mode: keyboard and the first available controller.
+    Auto,
+    Keyboard,
+    /// Zero-based connected-controller ordinal for the current session.
+    Gamepad(u32),
+    Network,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InputState {
+    pub status: PadStatus,
+    pub pressed: u16,
+    pub released: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerSlot {
+    pub slot_id: u8,
+    pub input_device: InputDevice,
+    pub input_state: InputState,
+    pub is_local: bool,
+}
+
+impl PlayerSlot {
+    fn new(slot_id: u8) -> Self {
+        Self { slot_id, input_device: if slot_id == 0 { InputDevice::Auto } else { InputDevice::None }, input_state: InputState::default(), is_local: true }
+    }
+    pub fn update(&mut self, status: PadStatus) {
+        let previous = self.input_state.status.button;
+        self.input_state = InputState { status, pressed: status.button & !previous, released: previous & !status.button };
+    }
+}
+
 pub struct PadShared {
-    pub ports: Mutex<[PadStatus; 4]>,
+    pub slots: Mutex<[PlayerSlot; 4]>,
+}
+
+impl Default for PadShared {
+    fn default() -> Self { Self { slots: Mutex::new(std::array::from_fn(|i| PlayerSlot::new(i as u8))) } }
+}
+
+impl PadShared {
+    pub fn statuses(&self) -> [PadStatus; 4] { self.slots.lock().unwrap().map(|s| s.input_state.status) }
+    pub fn assign(&self, slot: usize, device: InputDevice) {
+        if let Some(s) = self.slots.lock().unwrap().get_mut(slot) {
+            if s.input_device != device {
+                s.update(PadStatus::default());
+            }
+            s.input_device = device;
+            s.is_local = device != InputDevice::Network;
+        }
+    }
+    pub fn set_local(&self, slot: usize, status: PadStatus) {
+        if let Some(s) = self.slots.lock().unwrap().get_mut(slot) {
+            if s.is_local && s.input_device != InputDevice::None { s.update(status); }
+        }
+    }
+    pub fn set_remote(&self, slot: usize, status: PadStatus) {
+        if let Some(s) = self.slots.lock().unwrap().get_mut(slot) {
+            if s.input_device == InputDevice::Network && !s.is_local { s.update(status); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slots_are_isolated_and_unassigned_is_neutral() {
+        let p = PadShared::default();
+        p.set_local(0, PadStatus { button: BUTTON_A, connected: true, ..Default::default() });
+        assert_eq!(p.statuses()[0].button, BUTTON_A);
+        assert_eq!(p.statuses()[1].button, 0);
+        assert!(!p.statuses()[1].connected);
+        p.set_local(1, PadStatus { button: BUTTON_B, connected: true, ..Default::default() });
+        assert_eq!(p.statuses()[1].button, 0);
+        assert_eq!(p.slots.lock().unwrap()[0].input_state.pressed, BUTTON_A);
+    }
+    #[test]
+    fn disconnect_reconnect_and_remote_slot() {
+        let p = PadShared::default();
+        p.assign(1, InputDevice::Gamepad(0));
+        p.set_local(1, PadStatus { button: BUTTON_B, connected: true, ..Default::default() });
+        p.set_local(1, PadStatus::default());
+        assert!(!p.statuses()[1].connected);
+        assert_eq!(p.slots.lock().unwrap()[1].input_state.released, BUTTON_B);
+        p.set_local(1, PadStatus { button: BUTTON_A, connected: true, ..Default::default() });
+        assert_eq!(p.statuses()[1].button, BUTTON_A);
+        p.assign(2, InputDevice::Network);
+        p.set_local(2, PadStatus { button: BUTTON_B, connected: true, ..Default::default() });
+        assert_eq!(p.statuses()[2].button, 0);
+        p.set_remote(2, PadStatus { button: BUTTON_X, connected: true, ..Default::default() });
+        assert_eq!(p.statuses()[2].button, BUTTON_X);
+    }
 }

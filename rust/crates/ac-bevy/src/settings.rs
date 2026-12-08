@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use bevy::render::extract_resource::ExtractResource;
 use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, VideoModeSelection, WindowMode};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 /// Output volume as f32 bits (read by the audio callback).
@@ -28,7 +28,7 @@ pub enum WindowKind {
     Fullscreen,
 }
 
-#[derive(Default, Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Framing {
     #[default]
     Fit,
@@ -38,12 +38,35 @@ pub enum Framing {
 
 const CAMERA_ZOOM: &[u32] = &[75, 85, 100];
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum PlayerDevice {
+    None,
+    Auto,
+    Keyboard,
+    Gamepad(u32),
+    Network,
+}
+
+impl From<PlayerDevice> for gc_runtime::pad::InputDevice {
+    fn from(value: PlayerDevice) -> Self {
+        use gc_runtime::pad::InputDevice;
+        match value {
+            PlayerDevice::None => InputDevice::None,
+            PlayerDevice::Auto => InputDevice::Auto,
+            PlayerDevice::Keyboard => InputDevice::Keyboard,
+            PlayerDevice::Gamepad(id) => InputDevice::Gamepad(id),
+            PlayerDevice::Network => InputDevice::Network,
+        }
+    }
+}
+
 const WINDOW_SIZES: &[(u32, u32)] = &[
     (960, 720), (1080, 1080), (1280, 720), (1280, 960), (1920, 1080),
     (2560, 1440), (3440, 1440), (3840, 2160),
 ];
 
 #[derive(Serialize, Deserialize, Clone, Resource, ExtractResource, Debug)]
+#[extract_app(bevy::render::RenderApp)]
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
@@ -64,11 +87,13 @@ pub struct Settings {
     pub internal_res: u32,
     /// FPS counter in the top-right corner.
     pub show_fps: bool,
+    /// Device ownership by PAD port; slot 0 keeps legacy combined input by default.
+    pub players: [PlayerDevice; 4],
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { version: 4, volume: 1.0, window: WindowKind::Windowed, window_size: (1280, 960), framing: Framing::Fit, camera_zoom: 100, smooth_acres: true, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true }
+        Settings { version: 5, volume: 1.0, window: WindowKind::Windowed, window_size: (1280, 960), framing: Framing::Fit, camera_zoom: 100, smooth_acres: true, gamma: 1.0, vsync: true, internal_res: 4, show_fps: true, players: [PlayerDevice::Auto, PlayerDevice::None, PlayerDevice::None, PlayerDevice::None] }
     }
 }
 
@@ -79,16 +104,38 @@ pub fn settings_path() -> PathBuf {
     crate::input::config_path().with_file_name("settings.json")
 }
 
+#[cfg(test)]
+mod player_tests {
+    use super::*;
+    #[test]
+    fn assignments_persist_and_legacy_defaults_to_slot_zero() {
+        let file = std::env::temp_dir().join(format!("ac-players-{}.json", std::process::id()));
+        let mut settings = Settings::default();
+        settings.players = [PlayerDevice::Keyboard, PlayerDevice::Gamepad(0), PlayerDevice::Network, PlayerDevice::None];
+        settings.save_to(&file);
+        assert_eq!(Settings::load_from(&file).players, settings.players);
+        settings.players[2] = PlayerDevice::Gamepad(0);
+        settings.save_to(&file);
+        assert_eq!(Settings::load_from(&file).players[2], PlayerDevice::None);
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(Settings::load_from(&file).players, Settings::default().players);
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
 impl Settings {
     pub fn load() -> Settings {
-        let s: Settings = std::fs::read_to_string(settings_path())
+        Self::load_from(&settings_path())
+    }
+    fn load_from(path: &Path) -> Settings {
+        let s: Settings = std::fs::read_to_string(path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         s.sanitized()
     }
     fn sanitized(mut self) -> Settings {
-        self.version = 4;
+        self.version = 5;
         if !WINDOW_SIZES.contains(&self.window_size) {
             self.window_size = Settings::default().window_size;
         }
@@ -98,10 +145,19 @@ impl Settings {
         self.volume = self.volume.clamp(0.0, 1.5);
         self.gamma = self.gamma.clamp(0.5, 2.0);
         self.internal_res = self.internal_res.clamp(1, 6);
+        for i in 0..self.players.len() {
+            if let PlayerDevice::Gamepad(id) = self.players[i] {
+                if self.players[..i].contains(&PlayerDevice::Gamepad(id)) {
+                    self.players[i] = PlayerDevice::None;
+                }
+            }
+        }
         self
     }
     pub fn save(&self) {
-        let p = settings_path();
+        self.save_to(&settings_path());
+    }
+    fn save_to(&self, p: &Path) {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }

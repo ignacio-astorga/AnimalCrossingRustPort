@@ -26,7 +26,7 @@ El build Linux de referencia se preparó en Fedora 45 y requiere **glibc 2.44** 
 | Abrir ajustes | P |
 | Ver diagnóstico | F1 |
 
-Los lanzadores abren el juego desde el directorio del paquete. Allí se crea `memcard/slotA.bin`; conserva ese archivo al actualizar. El port guarda los controles y ajustes en la carpeta de configuración del usuario. Puedes sobrescribir las rutas mediante `AC_MEMCARD`, `AC_CONTROLS` y `AC_SETTINGS`.
+La tarjeta virtual ahora se guarda en el perfil del usuario y se conserva al reemplazar el paquete: Linux usa `$XDG_DATA_HOME/AnimalCrossingRustPort/memcard/slotA.bin` (o `~/.local/share/AnimalCrossingRustPort/memcard/slotA.bin`) y Windows usa `%LOCALAPPDATA%\AnimalCrossingRustPort\memcard\slotA.bin`. En el primer inicio busca una tarjeta anterior junto al ejecutable y la copia sin borrar el original. Puedes fijar otra ruta con `AC_MEMCARD`; los controles y ajustes también permanecen en el perfil del usuario.
 
 ### Pantalla y gráficos
 
@@ -49,7 +49,7 @@ El [directorio de texturas 4K](textures/packs/4k/README.md) reserva la estructur
 - Arranque directo con una ruta de disco y detección de `game.iso` junto al ejecutable.
 - Validación del identificador, la revisión y la estructura básica de la tabla de archivos del disco, con errores legibles antes de iniciar Bevy.
 - Rechazo de CISO con tamaño de bloque cero.
-- Lanzadores para Linux y Windows que fijan el directorio de la tarjeta virtual.
+- Tarjeta virtual persistente en el perfil del usuario, con migración no destructiva desde el paquete anterior.
 - El renderizador usa el descarte de caras pedido por GX y conserva la orientación al convertir tiras de triángulos. El modelo del buzón usa ese estado para dibujar el cuerpo y la tapa.
 - Presets de ventana, escala de renderizado, campo visual panorámico y zoom alejado. En vista ampliada, el descarte de actores tiene en cuenta la proyección y **Smooth acres** solicita vecinas antes y reduce el desplazamiento de cámara en el cruce.
 - Los rectángulos de fundido y fondos de pantalla completa usan el ancho disponible. El HUD se mantiene centrado. El resultado en el pueblo y al introducir nombres sigue pendiente de validación visual.
