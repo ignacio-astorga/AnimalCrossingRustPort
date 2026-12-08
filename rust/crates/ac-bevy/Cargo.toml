@@ -4,13 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bevy = "0.19.1"
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "default_app", "default_platform", "bevy_render", "bevy_core_pipeline", "bevy_post_process", "bevy_gizmos_render", "bevy_anti_alias", "bevy_gltf", "bevy_pbr", "scene", "picking", "bevy_light", "bevy_mikktspace", "morph_animation", "morph", "ui", "audio", "png", "jpeg", "vorbis", "wav"] }
 gc-runtime = { path = "../gc-runtime" }
 ac-recomp = { path = "../ac-recomp" }
 cpal = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wgpu = { version = "29", default-features = false }
+wgpu-types = "30.0.2"
 
 [dev-dependencies]
-naga = { version = "29", features = ["wgsl-in"] }
+naga = { version = "30", features = ["wgsl-in"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "noop", "wgsl"] }

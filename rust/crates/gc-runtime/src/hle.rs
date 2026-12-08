@@ -333,7 +333,7 @@ pub fn call(c: &mut Ctx, addr: u32) -> bool {
         "PADSetSamplingCallback" => c.set_gpr(3, 0),
         "PADRead" => {
             let dst = c.gpr(3);
-            let mut ports = *m.pad.ports.lock().unwrap();
+            let mut ports = m.pad.statuses();
             if let Ok(v) = std::env::var("AC_FAKE_PAD") {
                 // Diagnostic: hold a button mask on port 0 (hex), e.g. 1000 = Start.
                 let n = PADREADS.load(std::sync::atomic::Ordering::Relaxed);
@@ -358,7 +358,7 @@ pub fn call(c: &mut Ctx, addr: u32) -> bool {
         "SIProbe" | "SIGetType" => {
             // SI_GC_CONTROLLER for connected ports, SI_ERROR_NO_RESPONSE otherwise.
             let ch = (c.gpr(3) & 3) as usize;
-            let connected = m.pad.ports.lock().unwrap()[ch].connected
+            let connected = m.pad.statuses()[ch].connected
                 || ch == 0 && (std::env::var_os("AC_FAKE_PAD").is_some() || std::env::var_os("AC_PAD_SCRIPT").is_some());
             c.set_gpr(3, if connected { 0x0900_0000 } else { 0x08 });
         }

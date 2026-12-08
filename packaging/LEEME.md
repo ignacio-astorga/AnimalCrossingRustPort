@@ -8,7 +8,7 @@ Necesitas tu imagen de **Animal Crossing (USA), GAFE01 revisión 0**. Usa un ISO
 
 El port busca `game.iso` y otras imágenes compatibles junto al ejecutable y desde la carpeta de lanzamiento. Si eliges una imagen externa, valida e intenta copiarla como `game.iso`. Si ya existe, la conserva. Si la carpeta no permite copiar, abre la imagen de origen.
 
-Guarda el paquete en una carpeta donde puedas escribir. Los lanzadores usan esa carpeta para la tarjeta `memcard/slotA.bin`. Conserva ese archivo al cambiar de versión. Los controles y ajustes se guardan en el perfil del usuario.
+La tarjeta virtual se guarda en el perfil del usuario para que sobreviva al reemplazo o cambio de carpeta del paquete. Linux usa `$XDG_DATA_HOME/AnimalCrossingRustPort/memcard/slotA.bin` o, si no está definido, `~/.local/share/AnimalCrossingRustPort/memcard/slotA.bin`. Windows usa `%LOCALAPPDATA%\AnimalCrossingRustPort\memcard\slotA.bin`. Al iniciar, si aún no existe ahí, el port busca una tarjeta anterior junto al ejecutable y la copia sin eliminar el original. También puedes fijar una ruta personalizada con `AC_MEMCARD`.
 
 Pulsa **Enter** para Start, **X** para A y **Z** para B. Las flechas mueven el stick. **F2** abre los controles y **P** abre ajustes.
 

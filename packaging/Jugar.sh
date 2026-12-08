@@ -2,7 +2,7 @@
 set -eu
 
 package=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-export AC_LAUNCH_DIR="$PWD"
+export AC_LAUNCH_DIR="$package"
 case $# in
   0)
     cd -- "$package"

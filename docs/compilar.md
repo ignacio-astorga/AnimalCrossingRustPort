@@ -9,6 +9,8 @@ Un clon limpio contiene el runtime escrito a mano y las herramientas. Para ejecu
 3. Instala Python 3 y Rust mediante [`rustup`](https://rustup.rs/). La compilación de referencia usó Rust 1.100.1. Instala un JDK 21 y [Ghidra 12.1.4](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.1.4_build). Instala la [extensión GameCubeLoader de la serie Ghidra 12.1](https://github.com/Cuyler36/Ghidra-GameCube-Loader/releases/tag/1.3.1) en esa instalación de Ghidra. `analyzeHeadless` viene con Ghidra.
 4. Usa una carpeta de trabajo externa al repositorio y una ruta absoluta sin componentes que empiecen por punto. Ghidra Headless rechaza esas rutas de proyecto. Guarda allí el disco extraído, el proyecto de Ghidra y sus exportaciones. Mantén un `Cargo.lock` local si necesitas volver a compilar con las mismas versiones de dependencias.
 
+En una terminal sin interacción, fija `JAVA_HOME` a la carpeta del JDK antes de ejecutar Ghidra; de lo contrario, `analyzeHeadless` puede detenerse con `Unable to prompt user for JDK path, no TTY detected`. Comprueba también `pkg-config --modversion wayland-client` en Linux antes de compilar: un resultado de «not found» indica que faltan las cabeceras Wayland de la lista siguiente.
+
 El análisis y la primera compilación pueden tardar varios minutos y requieren varios GiB libres. La rama de compilación de referencia usa el perfil dev generado, que optimiza los crates recompilados.
 
 ## Linux x86-64
@@ -105,7 +107,7 @@ Invoke-Checked .\target\debug\ac-bevy.exe $env:AC_DISC
 ## Comprobar o empaquetar tu build local
 
 - Desde `rust/`, con `AC_DISC` configurada, ejecuta `cargo run --locked -p ac-recomp --bin preflight -- 90` y revisa `preflight_report.txt` para la comprobación sin interfaz.
-- Para crear una carpeta de ejecución, copia el binario como `AnimalCrossing` o `AnimalCrossing.exe` y añade `packaging/Jugar.sh` o `packaging/Jugar.cmd`, `packaging/LEEME.md` y `LICENSE`. Mantén esta carpeta fuera de lo que publicas. El lanzador guarda la tarjeta virtual en `memcard/slotA.bin` junto a esos archivos.
+- Para crear una carpeta de ejecución, copia el binario como `AnimalCrossing` o `AnimalCrossing.exe` y añade `packaging/Jugar.sh` o `packaging/Jugar.cmd`, `packaging/LEEME.md` y `LICENSE`. Mantén esta carpeta fuera de lo que publicas. La tarjeta virtual se guarda en el perfil del usuario y se migra desde `memcard/slotA.bin` junto al ejecutable cuando se inicia una versión nueva por primera vez.
 - Si falla el análisis, revisa los mensajes de Ghidra y comprueba que el cargador `GameCubeLoader` está instalado y que `export/` contiene `instructions.csv`, `registers.csv`, `memory.csv` y `functions_raw.csv`. El script auxiliar desactiva el demangler de CodeWarrior que falló con la versión local. `ApplySymbols.java` conserva los nombres de los mapas del disco.
 - Si Cargo indica que falta `rust/Cargo.toml`, vuelve a ejecutar la generación. Si una dependencia nueva rompe el build, conserva el lockfile de tu compilación funcional y compara ambas resoluciones.
 

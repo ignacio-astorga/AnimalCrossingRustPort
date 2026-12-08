@@ -120,14 +120,55 @@ pub struct GpuVertex {
     pub uv: [[f32; 2]; 8],
 }
 
+/// Per-draw aspect policy, classified from the guest projection and screen coverage.
+/// Concept adapted (no code copied) from ACGC-PC-Multiplayer `pc/src/pc_gx.c` and
+/// Nookery `pc/src/aurora_widescreen.cpp`: hor+ scene, corrected 4:3 UI, fullscreen effects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ViewportMode {
+    #[default]
+    Widescreen,
+    Pillarbox,
+    Stretch,
+}
+
+impl ViewportMode {
+    fn classify(orthographic: bool, covers_screen: bool, wide_transition: bool) -> Self {
+        if wide_transition {
+            return Self::Stretch;
+        }
+        if orthographic {
+            if covers_screen { Self::Stretch } else { Self::Pillarbox }
+        } else {
+            Self::Widescreen
+        }
+    }
+}
+
+/// The decomp's iris and triforce wipes start with a 60-degree, 4:3 perspective
+/// (vertical scale cot(30°)). The runtime hook widens that matrix once at startup.
+/// Recognize the resulting matrix here so GX batches skip camera zoom/aspect scaling.
+fn has_expanded_transition_projection(projection: [f32; 6], orthographic: bool) -> bool {
+    const MAX_TRANSITION_STRETCH: f32 = 1.40625; // 2.5 / (4:3)^2
+    if orthographic || !projection[0].is_finite() || !projection[2].is_finite() {
+        return false;
+    }
+    let (x, y) = (projection[0].abs(), projection[2].abs());
+    if x <= f32::EPSILON || (y - 1.732_050_8).abs() > 0.025 {
+        return false;
+    }
+    let stretch = x / y;
+    stretch > 0.80 && stretch <= MAX_TRANSITION_STRETCH + 0.01
+}
+
 #[derive(Clone, Default)]
 pub struct Batch {
     pub key: u64,
     pub tev: Arc<TevState>,
     /// Raw BP GEN_MODE cull bits. Lines and points always use zero.
     pub cull: u32,
-    /// A screen-space rectangle covering the guest screen, such as a fade or menu backdrop.
-    pub fullscreen_overlay: bool,
+    /// Aspect policy for this draw, inferred from its projection and screen coverage.
+    pub viewport_mode: ViewportMode,
     /// Each vertex of the batch's draws once; `indices` (into `verts`) lists the triangles in
     /// submission order (strips and fans share their vertices instead of repeating them).
     pub verts: Vec<GpuVertex>,
@@ -1102,7 +1143,8 @@ impl Gx {
         // Lines and points become screen-space quads of the line width / point size (BP 0x22, in
         // 1/6 pixel), as Dolphin's geometry shader draws them: a line widens along its minor axis
         // (a mostly horizontal line gets taller). The NES emulator draws every scanline this way.
-        let fullscreen_overlay = ortho && matches!(prim, 0x80 | 0x88 | 0x98 | 0xA0) && covers_screen(&out);
+        let wide_transition = has_expanded_transition_projection(pr, ortho);
+        let viewport_mode = ViewportMode::classify(ortho, matches!(prim, 0x80 | 0x88 | 0x98 | 0xA0) && covers_screen(&out), wide_transition);
         let (prim, n) = if matches!(prim, 0xA8 | 0xB0 | 0xB8) {
             let lp = self.bp[0x22];
             let mut q = Vec::with_capacity(tris * 2);
@@ -1147,7 +1189,7 @@ impl Gx {
             (raw, mtx, view, m12, vtx)
         });
         let rect = self.pixel_rect(xoff, yoff);
-        if let Some(b) = self.batch_for(key, tev, rect, cull, fullscreen_overlay) {
+        if let Some(b) = self.batch_for(key, tev, rect, cull, viewport_mode) {
             if b.verts.is_empty() {
                 if let Some((raw, mtx, view, m12, vtx)) = dbg {
                     b.dbg_raw = raw;
@@ -1223,7 +1265,7 @@ impl Gx {
         [x0, y0, x1.max(x0), y1.max(y0)]
     }
 
-    fn batch_for(&mut self, key: u64, tev: Arc<TevState>, rect: [u32; 4], cull: u32, fullscreen_overlay: bool) -> Option<&mut Batch> {
+    fn batch_for(&mut self, key: u64, tev: Arc<TevState>, rect: [u32; 4], cull: u32, viewport_mode: ViewportMode) -> Option<&mut Batch> {
         if self.frame.verts >= MAX_FRAME_VERTS {
             return None;
         }
@@ -1232,13 +1274,13 @@ impl Gx {
         let ortho = self.xf_reg[0x26] != 0;
         let reuse = !after_copy && self.frame.batches.last().is_some_and(|b| {
             b.key == key && b.rect == rect && b.cull == cull && b.is_orthographic() == ortho
-                && b.fullscreen_overlay == fullscreen_overlay
+                && b.viewport_mode == viewport_mode
         });
         if !reuse {
             if self.frame.batches.len() >= MAX_BATCHES {
                 return None;
             }
-            let mut b = Batch { key, tev, rect, cull, fullscreen_overlay, ..Default::default() };
+            let mut b = Batch { key, tev, rect, cull, viewport_mode, ..Default::default() };
             for i in 0..7 {
                 b.proj[i] = f32::from_bits(self.xf_reg[0x20 + i]);
             }
@@ -1549,18 +1591,34 @@ mod draw_tests {
         let mut quad = [[-1.0, -0.9], [1.0, -0.9], [1.0, 0.9], [-1.0, 0.9]]
             .map(|[x, y]| GpuVertex { pos: [x, y, 0.0, 1.0], ..GpuVertex::default() });
         assert!(covers_screen(&quad));
+        assert_eq!(ViewportMode::classify(true, covers_screen(&quad), false), ViewportMode::Stretch);
+        assert_eq!(ViewportMode::classify(false, covers_screen(&quad), false), ViewportMode::Widescreen);
         quad[0].pos[0] = -0.5;
         assert!(!covers_screen(&quad));
+        assert_eq!(ViewportMode::classify(true, covers_screen(&quad), false), ViewportMode::Pillarbox);
+    }
+
+    #[test]
+    fn expanded_sixty_degree_transition_projection_uses_stretch_mode() {
+        let vertical = 1.732_050_8;
+        let original_x = vertical / (4.0 / 3.0);
+        let wide_x = original_x * (16.0 / 9.0) / (4.0 / 3.0);
+        let original = [original_x, 0.0, vertical, 0.0, -1.0, -20.0];
+        let widened = [wide_x, 0.0, vertical, 0.0, -1.0, -20.0];
+        assert!(!has_expanded_transition_projection(original, false));
+        assert!(has_expanded_transition_projection(widened, false));
+        assert_eq!(ViewportMode::classify(false, false, true), ViewportMode::Stretch);
+        assert!(!has_expanded_transition_projection(widened, true));
     }
 
     #[test]
     fn different_projection_kinds_keep_separate_batches() {
         let mut gx = Gx::default();
         let tev = Arc::new(TevState::default());
-        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, false).unwrap();
+        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, ViewportMode::Widescreen).unwrap();
         gx.xf_reg[0x26] = 1;
-        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, false).unwrap();
-        gx.batch_for(1, tev, [0, 0, 10, 10], 0, false).unwrap();
+        gx.batch_for(1, tev.clone(), [0, 0, 10, 10], 0, ViewportMode::Pillarbox).unwrap();
+        gx.batch_for(1, tev, [0, 0, 10, 10], 0, ViewportMode::Pillarbox).unwrap();
         assert_eq!(gx.frame.batches.len(), 2);
         assert!(!gx.frame.batches[0].is_orthographic());
         assert!(gx.frame.batches[1].is_orthographic());

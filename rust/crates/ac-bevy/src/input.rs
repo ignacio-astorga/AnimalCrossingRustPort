@@ -369,17 +369,18 @@ struct Devices<'a> {
     origins: &'a Origins,
     mouse_stick: Vec2,
     deadzone: f32,
+    allow_keys: bool,
 }
 
 impl Devices<'_> {
     /// 0..1 strength of one source.
     fn value(&self, s: &Source) -> f32 {
         match *s {
-            Source::Key(k) => self.keys.pressed(k) as u8 as f32,
-            Source::Mouse(b) => self.mouse.pressed(b) as u8 as f32,
+            Source::Key(k) => (self.allow_keys && self.keys.pressed(k)) as u8 as f32,
+            Source::Mouse(b) => (self.allow_keys && self.mouse.pressed(b)) as u8 as f32,
             Source::MouseMove(x, sign) => {
                 let v = if x { self.mouse_stick.x } else { -self.mouse_stick.y };
-                (v * sign).clamp(0.0, 1.0)
+                if self.allow_keys { (v * sign).clamp(0.0, 1.0) } else { 0.0 }
             }
             Source::Pad(b) => self
                 .pads
@@ -407,6 +408,7 @@ pub fn read_input(
     motion: Res<AccumulatedMouseMotion>,
     pads: Query<(Entity, &Gamepad)>,
     mut input: ResMut<Input>,
+    settings: Res<crate::settings::Settings>,
 ) {
     let pads: Vec<(Entity, &Gamepad)> = pads.iter().collect();
     input.origins.observe(std::time::Instant::now(), &pads);
@@ -414,11 +416,34 @@ pub fn read_input(
     // Mouse movement drives a virtual stick that recentres when the mouse stops.
     let ms = (input.mouse_stick + motion.delta * c.mouse_sensitivity).clamp(Vec2::splat(-1.0), Vec2::splat(1.0));
     input.mouse_stick = ms * (1.0 - c.mouse_return.clamp(0.0, 1.0));
-    let dev = Devices { keys: &keys, mouse: &mouse, pads, origins: &input.origins, mouse_stick: ms, deadzone: c.deadzone };
+    let all_pads = pads;
+    let reserved: Vec<u32> = settings.players.iter().filter_map(|p| match p {
+        crate::settings::PlayerDevice::Gamepad(index) => Some(*index),
+        _ => None,
+    }).collect();
     if input.menu_open || crate::settings::MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
-        input.pad.ports.lock().unwrap()[0] = PadStatus { connected: true, ..default() };
+        input.pad.set_local(0, PadStatus { connected: true, ..default() });
         return;
     }
+    for (slot_id, assignment) in settings.players.iter().copied().enumerate() {
+        let device: pad::InputDevice = assignment.into();
+        input.pad.assign(slot_id, device);
+        if device == pad::InputDevice::Network { continue; }
+        let selected_pads: Vec<_> = match device {
+            pad::InputDevice::Auto => all_pads.iter().enumerate().filter(|(i, _)| !reserved.contains(&(*i as u32))).map(|(_, p)| *p).collect(),
+            pad::InputDevice::Gamepad(index) => all_pads.get(index as usize).copied().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        let connected = match device {
+            pad::InputDevice::None => false,
+            pad::InputDevice::Gamepad(_) => !selected_pads.is_empty(),
+            _ => true,
+        };
+        let dev = Devices { keys: &keys, mouse: &mouse, pads: selected_pads, origins: &input.origins, mouse_stick: ms, deadzone: c.deadzone, allow_keys: matches!(device, pad::InputDevice::Auto | pad::InputDevice::Keyboard) };
+        if !connected {
+            input.pad.set_local(slot_id, PadStatus::default());
+            continue;
+        }
     let v = |name: &str| -> f32 {
         input.parsed.iter().find(|(n, _)| n == name).map_or(0.0, |(_, l)| l.iter().map(|s| dev.value(s)).fold(0.0, f32::max))
     };
@@ -445,7 +470,8 @@ pub fn read_input(
     s.trigger_r = (tr.clamp(0.0, 1.0) * 255.0) as u8;
     s.analog_a = if s.button & pad::BUTTON_A != 0 { 255 } else { 0 };
     s.analog_b = if s.button & pad::BUTTON_B != 0 { 255 } else { 0 };
-    input.pad.ports.lock().unwrap()[0] = s;
+    input.pad.set_local(slot_id, s);
+    }
 }
 
 // ---- rebinding screen (F2) ----
