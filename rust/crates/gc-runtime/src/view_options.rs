@@ -102,6 +102,7 @@ pub fn call(c: &mut Ctx, addr: u32) -> Option<bool> {
         }
         0x8183_6C74 => {
             update_preload(c, smooth);
+            crate::acre_trace::log_refresh(c);
             Some(false) // Let the original request and complete DMA through its normal path.
         }
         // The sibling PC renderer switches its aspect mode around these screen wipes. The

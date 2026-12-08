@@ -93,6 +93,9 @@ pub fn call(c: &mut Ctx, addr: u32) -> bool {
     if let Some(handled) = crate::view_options::call(c, addr) {
         return handled;
     }
+    if let Some(handled) = crate::acre_trace::call(c, addr) {
+        return handled;
+    }
     if let Some(h) = hot(addr) {
         let msr = c.r(gc_core::REG_MSR, 4);
         let was = ((msr & gc_core::MSR_EE) != 0) as u32;
